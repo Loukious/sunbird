@@ -10,6 +10,9 @@ use std::ffi::c_void;
 
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
 pub mod desktop;
+#[cfg(target_arch = "x86_64")] pub mod desktop_appearance;
+#[cfg(target_arch = "x86_64")]
+pub mod desktop_stream_quality;
 #[cfg(feature = "file")] pub mod file;
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
 pub mod gateway_send;

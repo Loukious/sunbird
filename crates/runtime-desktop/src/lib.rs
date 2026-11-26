@@ -9,6 +9,7 @@
 ))]
 
 mod accessories;
+#[cfg(windows)] mod appearance;
 mod badges;
 mod composer;
 mod context_menu;
@@ -31,6 +32,7 @@ mod os;
 mod restart;
 mod settings;
 mod staff;
+#[cfg(windows)] mod stream_quality;
 
 use std::{
    ffi::c_void,
@@ -193,7 +195,7 @@ static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mut
 /// reading the gateway registry and HTTP vtables once started, so hooks swapped
 /// later from [`start`]'s thread never run. [`start`] picks up what this
 /// hooked.
-pub fn prepare() -> Result<(), Error> {
+pub fn prepare(#[cfg(windows)] home: &Path) -> Result<(), Error> {
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
    open_access_gate(&image);
@@ -221,6 +223,10 @@ pub fn prepare() -> Result<(), Error> {
    composer::install(&image);
    badges::install(&image);
    emoji::install(&image);
+   #[cfg(windows)]
+   appearance::install(&image, home);
+   #[cfg(windows)]
+   stream_quality::install(&image);
    <os::Os as os::DesktopOs>::install(&image);
    let registry = phoenix_runtime::hook(&image);
    if registry.is_ok() {
@@ -396,6 +402,11 @@ impl Platform for Desktop {
       api: &Object<'js>,
       messages: &Object<'js>,
    ) -> rquickjs::Result<()> {
+      #[cfg(windows)]
+      {
+         js::stream_quality(ctx, plugin, api)?;
+         appearance::enable(plugin);
+      }
       js::ui::desktop_patch_api(ctx, plugin, api, messages)
    }
 
@@ -404,6 +415,8 @@ impl Platform for Desktop {
    }
 
    fn unload(&self, ctx: &Ctx<'_>, plugin: &str) {
+      #[cfg(windows)]
+      appearance::disable(plugin);
       js::unload(ctx, plugin);
    }
 

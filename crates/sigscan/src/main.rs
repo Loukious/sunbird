@@ -435,6 +435,48 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                .and_then(|func| desktop::home_badge(image, func))
                .and_then(moved),
          );
+         if abi == x86::Abi::Win64 {
+            report(
+               "theme presets",
+               phoenix_sigs::desktop_appearance::themes(image).map(|found| {
+                  format!(
+                     "{} ({} gradients, palette {}, publisher {}, window publisher {}, base \
+                      setter {}, gradient setter {}, select {}, pick {}, clear {}, local {})",
+                     at(found.resolve),
+                     found.gradients.len(),
+                     at(found.build_palette),
+                     at(found.publish),
+                     at(found.publish_window),
+                     at(found.set_base),
+                     at(found.apply_gradient),
+                     at(found.select),
+                     at(found.pick),
+                     at(found.clear),
+                     at(found.use_local),
+                  )
+               }),
+            );
+            report(
+               "app icons",
+               phoenix_sigs::desktop_appearance::icons(image).map(|found| {
+                  format!(
+                     "{} ({} icons, select {}, pick {}, settings {}, get {}, availability {})",
+                     at(found.resolve),
+                     found.assets.len(),
+                     at(found.select),
+                     at(found.pick),
+                     at(found.settings),
+                     at(found.get),
+                     at(found.available),
+                  )
+               }),
+            );
+            report(
+               "stream quality",
+               phoenix_sigs::desktop_stream_quality::locate(image)
+                  .map(|found| format!("{} (boost tier {})", at(found.check), found.max_tier)),
+            );
+         }
          let json = desktop::message_json(image);
          report(
             "message json",

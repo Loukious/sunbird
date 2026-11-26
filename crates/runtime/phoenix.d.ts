@@ -1010,6 +1010,11 @@ declare namespace Phoenix {
 
   interface Api {
     readonly gateway: Gateway;
+    /// Available when Desktop Phoenix's native stream-quality check is supported.
+    readonly streamQuality?: {
+      /// Enable additional built-in choices in the stream quality picker.
+      setAdditionalPresets(enabled: boolean): void;
+    };
     /// Observes a hook point after the client handled it.
     on<P>(sig: Sig<P>, listener: (payload: P) => void): void;
     hook<P>(sig: Sig<P>, hooks: Hooks<P>): void;
