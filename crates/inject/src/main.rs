@@ -9,9 +9,9 @@
 //! and exits.
 //!
 //! Without a DLL argument it installs itself to `%LOCALAPPDATA%\Sunbird` with
-//! Start Menu and Desktop shortcuts, and fetches the site's newest
-//! `phoenix.dll` there before each launch. Discord's own files stay untouched,
-//! so its updates never undo Sunbird. `--uninstall` removes both.
+//! Start Menu and Desktop shortcuts. It uses `phoenix.local.dll` when present,
+//! or updates `phoenix.dll` from the site. `--uninstall` removes the launcher
+//! and its loaders.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -359,7 +359,8 @@ mod windows {
             unsafe { CloseHandle(process) };
          }
          if !restart {
-            // Brings the running Discord forward, or leaves it as the user chose.
+            // Brings the running Discord forward, or leaves it as the user
+            // chose.
             if with_sunbird {
                Command::new(&exe).args(&args).current_dir(&app).spawn()?;
             }
@@ -464,9 +465,8 @@ mod windows {
       check(unsafe { QueueUserAPC(load, info.thread, remote as usize) } != 0)
    }
 
-   /// Copies this launcher into `home`, adds its shortcuts once, and brings
-   /// `phoenix.dll` up to the site's version. A failed update keeps the DLL
-   /// already there, so Sunbird still starts offline.
+   /// Copies this launcher into `home`, adds its shortcuts once and picks the
+   /// local loader or the site's loader. A failed update keeps the cached DLL.
    fn install(local: &Path, home: &Path) -> misstep::Result<PathBuf> {
       fs::create_dir_all(home)?;
       let launcher = home.join("sunbird.exe");
@@ -475,12 +475,21 @@ mod windows {
       if copied {
          fs::copy(&me, &launcher).context("copying the launcher")?;
       }
-      let dll = home.join("phoenix.dll");
-      if let Err(err) = update(home, &dll)
-         && !dll.is_file()
-      {
-         return Err(err.context("downloading phoenix.dll"));
-      }
+      let local_dll = home.join("phoenix.local.dll");
+      let dll = if local_dll.try_exists()? {
+         if !is_loader(&local_dll) {
+            misstep::bail!("{} is not a Windows loader", local_dll.display());
+         }
+         local_dll
+      } else {
+         let dll = home.join("phoenix.dll");
+         if let Err(err) = update(home, &dll)
+            && !dll.is_file()
+         {
+            return Err(err.context("downloading phoenix.dll"));
+         }
+         dll
+      };
       // Missing shortcuts never stop Discord from starting, and a shortcut the
       // user deleted stays deleted until they run the installer again.
       if copied {
@@ -557,8 +566,8 @@ mod windows {
       Ok(())
    }
 
-   /// Whether `path` is a Windows PE image carrying the version marker every
-   /// loader is built with (`crates/runtime/src/update.rs`).
+   /// Whether `path` is a Windows PE image carrying the loader's version
+   /// marker.
    fn is_loader(path: &Path) -> bool {
       fs::read(path).is_ok_and(|bytes| {
          bytes.starts_with(b"MZ")
