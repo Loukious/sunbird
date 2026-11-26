@@ -11,7 +11,8 @@
 //! Without a DLL argument it installs itself to `%LOCALAPPDATA%\Sunbird` with
 //! Start Menu and Desktop shortcuts. It uses `phoenix.local.dll` when present,
 //! or updates `phoenix.dll` from the site. `--uninstall` removes the launcher
-//! and its loaders.
+//! and its loaders. The optional Windows release bundle embeds the local loader
+//! and `FakeNitro` for installation in one step.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -61,6 +62,14 @@ mod windows {
       OptionExt,
       ResultExt,
    };
+
+   struct Bundle {
+      loader:  &'static [u8],
+      plugin:  &'static [u8],
+      license: &'static [u8],
+   }
+
+   include!(concat!(env!("OUT_DIR"), "/bundle.rs"));
 
    type Handle = *mut c_void;
 
@@ -527,10 +536,15 @@ mod windows {
       let launcher = home.join("sunbird.exe");
       let me = env::current_exe()?;
       let copied = !same_file(&me, &launcher);
+      let local_dll = home.join("phoenix.local.dll");
+      if let Some(bundle) = BUNDLE
+         && (copied || !local_dll.is_file())
+      {
+         install_bundle(local, home, &local_dll, &bundle)?;
+      }
       if copied {
          fs::copy(&me, &launcher).context("copying the launcher")?;
       }
-      let local_dll = home.join("phoenix.local.dll");
       let dll = if local_dll.try_exists()? {
          if !is_loader(&local_dll) {
             misstep::bail!("{} is not a Windows loader", local_dll.display());
@@ -551,6 +565,33 @@ mod windows {
          let _ = crate::shortcuts::sync(local, &launcher, false);
       }
       Ok(dll)
+   }
+
+   fn install_bundle(
+      local: &Path,
+      home: &Path,
+      loader: &Path,
+      bundle: &Bundle,
+   ) -> misstep::Result<()> {
+      let plugins = local.join("DiscordPhoenix").join("sunbird").join("plugins");
+      fs::create_dir_all(&plugins).context("creating the plugin directory")?;
+      install_bundled_file(loader, bundle.loader)?;
+      install_bundled_file(&plugins.join("fakenitro.js"), bundle.plugin)?;
+      install_bundled_file(&home.join("LICENSE.txt"), bundle.license)?;
+      Ok(())
+   }
+
+   fn install_bundled_file(path: &Path, bytes: &[u8]) -> misstep::Result<()> {
+      if fs::read(path).is_ok_and(|installed| installed == bytes) {
+         return Ok(());
+      }
+      let fresh = path.with_extension(format!("{}.new", std::process::id()));
+      let result = fs::write(&fresh, bytes).and_then(|()| fs::rename(&fresh, path));
+      if result.is_err() {
+         let _ = fs::remove_file(fresh);
+      }
+      result.with_context(|| format!("installing {}", path.display()))?;
+      Ok(())
    }
 
    fn same_file(a: &Path, b: &Path) -> bool {
