@@ -1071,6 +1071,62 @@ const STUB_PAGE: usize = 0x1000;
 #[cfg(any(windows, target_os = "linux"))]
 const TRAMPOLINE_AT: usize = 0x100;
 
+/// Installs a verified Windows detour when its prologue contains a relative call.
+///
+/// # Safety
+///
+/// The caller must check the displaced instructions and detour ABI, and install
+/// the hook before any thread can enter the target.
+#[cfg(windows)]
+pub unsafe fn hook_relative_entry(
+   image: &Image<'static>,
+   addr: usize,
+   len: usize,
+   detour: usize,
+) -> Result<usize, Error> {
+   let refuse = |message: &str| Error::Attach {
+      backend: "inline",
+      target: addr,
+      message: message.to_owned(),
+   };
+   if len < ABSOLUTE_JUMP_LEN {
+      return Err(refuse("the prologue is shorter than the jump"));
+   }
+   let code = image.read(addr, len).ok_or(Error::Unmapped { addr })?;
+   let decoder = Decoder::with_ip(64, code, addr as u64, DecoderOptions::NONE);
+   let mut instructions = decoder.into_iter().collect::<Vec<_>>();
+   if instructions.iter().any(|instruction| {
+      instruction.is_invalid()
+         || !matches!(
+            instruction.flow_control(),
+            FlowControl::Next | FlowControl::Call
+         )
+   }) {
+      return Err(refuse("the prologue has an unsupported instruction"));
+   }
+   let resume = Instruction::with_branch(iced_x86::Code::Jmp_rel32_64, (addr + len) as u64)
+      .map_err(|err| refuse(&err.to_string()))?;
+   instructions.push(resume);
+   let page = alloc_near(addr).ok_or_else(|| refuse("no free memory near the function"))?;
+   let relocated = BlockEncoder::encode(
+      64,
+      InstructionBlock::new(&instructions, page as u64),
+      BlockEncoderOptions::NONE,
+   )
+   .map_err(|err| refuse(&err.to_string()))?
+   .code_buffer;
+   if relocated.len() > STUB_PAGE {
+      return Err(refuse("the relocated prologue exceeds its page"));
+   }
+   // SAFETY: the destination is a fresh executable page, and no thread can
+   // run the original entry while its bytes are being replaced.
+   unsafe {
+      std::ptr::copy_nonoverlapping(relocated.as_ptr(), page as *mut u8, relocated.len());
+      image.write_code(addr, &absolute_jump(detour))?;
+   }
+   Ok(page)
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 impl Observed {
    #[must_use]

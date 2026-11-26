@@ -9,6 +9,9 @@
 use std::ffi::c_void;
 
 #[cfg(target_arch = "x86_64")] pub mod desktop;
+#[cfg(target_arch = "x86_64")] pub mod desktop_appearance;
+#[cfg(target_arch = "x86_64")]
+pub mod desktop_stream_quality;
 #[cfg(feature = "file")] pub mod file;
 #[cfg(target_arch = "x86_64")] pub mod gateway_send;
 #[cfg(target_arch = "x86_64")] pub mod http;

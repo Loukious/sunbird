@@ -118,6 +118,45 @@ impl Default for Choices<'_> {
    }
 }
 
+impl Choices<'_> {
+   fn plugin_enabled(&self, name: &str, header: &Header) -> bool {
+      if header.default_off {
+         self.enabled.contains(name)
+      } else {
+         !self.disabled.contains(name)
+      }
+   }
+}
+
+/// Reads an installed plugin's saved choice before starting the JavaScript engine.
+/// Desktop Windows does not ship a bundled copy of the plugin.
+#[cfg(windows)]
+#[must_use]
+pub fn installed_plugin_choice(home: &std::path::Path, plugin: &str, key: &str) -> Option<Chosen> {
+   let choices = fs::read(home.join("plugins.json")).ok()?;
+   let choices = serde_json::from_slice::<Choices<'_>>(&choices).ok()?;
+   let source = fs::read_to_string(home.join("plugins").join(format!("{plugin}.js"))).ok()?;
+   if !choices.plugin_enabled(plugin, &Header::from(source.as_str())) {
+      return None;
+   }
+   choices.settings.get(plugin)?.get(key).cloned()
+}
+
+/// Whether an installed plugin is enabled before the desktop runtime starts.
+#[cfg(windows)]
+#[must_use]
+pub fn installed_plugin_enabled(home: &std::path::Path, plugin: &str) -> bool {
+   let Ok(source) = fs::read_to_string(home.join("plugins").join(format!("{plugin}.js"))) else {
+      return false;
+   };
+   let header = Header::from(source.as_str());
+   let choices = fs::read(home.join("plugins.json"))
+      .ok()
+      .and_then(|bytes| serde_json::from_slice::<Choices<'_>>(&bytes).ok())
+      .unwrap_or_default();
+   choices.plugin_enabled(plugin, &header)
+}
+
 pub enum Before {
    Keep,
    Drop,
@@ -643,19 +682,10 @@ pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<S
       .js
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-   engine.context.with(|ctx| {
-      if let Some(registry) = ctx.userdata::<Registry<'_>>() {
-         *registry.chosen.borrow_mut() = choices.settings.into_owned();
-      }
-   });
    engine.plugins = sources
       .into_iter()
       .map(|(name, (source, installed))| {
-         let enabled = if Header::from(source.as_str()).default_off {
-            choices.enabled.contains(&name)
-         } else {
-            !choices.disabled.contains(&name)
-         };
+         let enabled = choices.plugin_enabled(&name, &Header::from(source.as_str()));
          (name, Loaded {
             source,
             enabled,
@@ -664,6 +694,11 @@ pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<S
          })
       })
       .collect();
+   engine.context.with(|ctx| {
+      if let Some(registry) = ctx.userdata::<Registry<'_>>() {
+         *registry.chosen.borrow_mut() = choices.settings.into_owned();
+      }
+   });
    let enabled = engine
       .plugins
       .iter()

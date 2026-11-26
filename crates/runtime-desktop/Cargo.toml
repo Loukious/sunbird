@@ -16,6 +16,10 @@ rquickjs           = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+image-webp = "0.2.4"
+windows-sys = { features = [ "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging" ], version = "0.61" }
+
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 libc = { workspace = true }
 

@@ -4,11 +4,13 @@
 pub mod native;
 pub mod ui;
 
+#[cfg(windows)] use std::collections::HashSet;
 use std::{
    cell::RefCell,
    collections::HashMap,
 };
 
+#[cfg(windows)] use rquickjs::Object;
 use rquickjs::{
    Ctx,
    Function,
@@ -46,6 +48,8 @@ pub struct Desktop<'js> {
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
    /// no picker presses to give them, only the unlock they turn on.
    pub emoji_pickers: RefCell<Vec<(u64, String)>>,
+   #[cfg(windows)]
+   stream_quality:    RefCell<HashSet<String>>,
    /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
    pub double_taps:   RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.hide` holds by id and plugin.
@@ -67,6 +71,34 @@ unsafe impl<'js> JsLifetime<'js> for Desktop<'js> {
    type Changed<'to> = Desktop<'to>;
 }
 
+#[cfg(windows)]
+pub fn stream_quality<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   api: &Object<'js>,
+) -> rquickjs::Result<()> {
+   if !crate::stream_quality::available() {
+      return Ok(());
+   }
+   let owner = plugin.to_owned();
+   let quality = Object::new(ctx.clone())?;
+   quality.set(
+      "setAdditionalPresets",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, enabled: bool| {
+         if let Some(registry) = ctx.userdata::<Desktop<'_>>() {
+            let mut owners = registry.stream_quality.borrow_mut();
+            if enabled {
+               owners.insert(owner.clone());
+            } else {
+               owners.remove(&owner);
+            }
+            crate::stream_quality::unlock(!owners.is_empty());
+         }
+      })?,
+   )?;
+   api.set("streamQuality", quality)
+}
+
 /// Drops the accessories, member decorations, context menu actions, open page
 /// callbacks, and emoji pick handlers `name` registered and redraws Discord
 /// without them.
@@ -74,6 +106,13 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return;
    };
+   #[cfg(windows)]
+   {
+      let mut owners = registry.stream_quality.borrow_mut();
+      if owners.remove(name) {
+         crate::stream_quality::unlock(!owners.is_empty());
+      }
+   }
    let mut list = registry.accessories.borrow_mut();
    let before = list.len();
    list.retain(|entry| entry.plugin != name);
