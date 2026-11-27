@@ -19,6 +19,7 @@ jobs:
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
 
   prepare:
+    if: github.repository != 'Loukious/sunbird'
     name: Prepare Release
     permissions:
       contents: write
@@ -40,3 +41,13 @@ jobs:
     needs: prepare
     if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' }}
     uses: ./.github/workflows/site.yml # zizmor: ignore[self-repository]
+
+  windows-release:
+    name: Windows Release
+    if: github.repository == 'Loukious/sunbird'
+    needs: ci
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/windows-release.yml # zizmor: ignore[self-repository]

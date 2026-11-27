@@ -39,6 +39,8 @@ fn main() {
 
 fn embed_bundle() {
    println!("cargo:rerun-if-env-changed=SUNBIRD_BUNDLE_DIR");
+   println!("cargo:rerun-if-env-changed=SUNBIRD_UPDATE_URL");
+   let managed = env::var_os("SUNBIRD_UPDATE_URL").is_some();
    let source = env::var_os("SUNBIRD_BUNDLE_DIR").map_or_else(
       || "const BUNDLE: Option<Bundle> = None;".to_owned(),
       |dir| {
@@ -52,11 +54,18 @@ fn embed_bundle() {
                path.to_str().expect("bundle path is UTF-8")
             )
          };
+         let mut names = vec!["fakenitro.js"];
+         if managed {
+            names.extend(["voice-quality.js", "better-screenshare.js"]);
+         }
+         let plugins = names
+            .into_iter()
+            .map(|name| format!("({name:?}, {})", file(name)))
+            .collect::<Vec<_>>()
+            .join(", ");
          format!(
-            "const BUNDLE: Option<Bundle> = Some(Bundle {{ loader: {}, plugin: {}, license: {} \
-             }});",
-            file("phoenix.local.dll"),
-            file("fakenitro.js"),
+            "const BUNDLE: Option<Bundle> = Some(Bundle {{ loader: {}, plugins: &[{plugins}], license: {} }});",
+            file(if managed { "phoenix.dll" } else { "phoenix.local.dll" }),
             file("LICENSE.txt"),
          )
       },

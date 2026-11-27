@@ -65,11 +65,13 @@ mod windows {
 
    struct Bundle {
       loader:  &'static [u8],
-      plugin:  &'static [u8],
+      plugins: &'static [(&'static str, &'static [u8])],
       license: &'static [u8],
    }
 
    include!(concat!(env!("OUT_DIR"), "/bundle.rs"));
+
+   const UPDATE_URL: Option<&str> = option_env!("SUNBIRD_UPDATE_URL");
 
    type Handle = *mut c_void;
 
@@ -143,8 +145,9 @@ mod windows {
    /// points it at a local server for testing; anything else must be https,
    /// since what it serves is loaded into Discord.
    fn site() -> misstep::Result<String> {
-      let site =
-         env::var("SUNBIRD_SITE").unwrap_or_else(|_| "https://assets.sunbird.tools".to_owned());
+      let site = env::var("SUNBIRD_SITE")
+         .unwrap_or_else(|_| UPDATE_URL.unwrap_or("https://assets.sunbird.tools").to_owned());
+      let site = site.trim_end_matches('/').to_owned();
       if !site_allowed(&site) {
          misstep::bail!("SUNBIRD_SITE must be https:// or a localhost server, not {site}");
       }
@@ -537,28 +540,41 @@ mod windows {
       let me = env::current_exe()?;
       let copied = !same_file(&me, &launcher);
       let local_dll = home.join("phoenix.local.dll");
-      if let Some(bundle) = BUNDLE
-         && (copied || !local_dll.is_file())
-      {
-         install_bundle(local, home, &local_dll, &bundle)?;
-      }
+      let dll = if UPDATE_URL.is_some() {
+         let site = site()?;
+         let dll = home.join("phoenix.dll");
+         let from_site = dll.is_file()
+            && fs::read_to_string(home.join("version.txt"))
+               .is_ok_and(|stamp| stamp.lines().next() == Some(site.as_str()));
+         if !from_site
+            && let Some(bundle) = BUNDLE
+         {
+            let version = image_version(bundle.loader).context("invalid bundled loader")?;
+            install_bundle(local, home, &dll, &bundle)?;
+            fs::write(home.join("version.txt"), version_stamp(&site, version))?;
+         }
+         update_or_use_cache(home, &dll, &site, from_site || BUNDLE.is_some())?;
+         dll
+      } else {
+         if let Some(bundle) = BUNDLE
+            && (copied || !local_dll.is_file())
+         {
+            install_bundle(local, home, &local_dll, &bundle)?;
+         }
+         if local_dll.try_exists()? {
+            if !is_loader(&local_dll) {
+               misstep::bail!("{} is not a Windows loader", local_dll.display());
+            }
+            local_dll
+         } else {
+            let dll = home.join("phoenix.dll");
+            update_or_use_cache(home, &dll, &site()?, true)?;
+            dll
+         }
+      };
       if copied {
          fs::copy(&me, &launcher).context("copying the launcher")?;
       }
-      let dll = if local_dll.try_exists()? {
-         if !is_loader(&local_dll) {
-            misstep::bail!("{} is not a Windows loader", local_dll.display());
-         }
-         local_dll
-      } else {
-         let dll = home.join("phoenix.dll");
-         if let Err(err) = update(home, &dll)
-            && !dll.is_file()
-         {
-            return Err(err.context("downloading phoenix.dll"));
-         }
-         dll
-      };
       // Missing shortcuts never stop Discord from starting, and a shortcut the
       // user deleted stays deleted until they run the installer again.
       if copied {
@@ -576,7 +592,9 @@ mod windows {
       let plugins = local.join("DiscordPhoenix").join("sunbird").join("plugins");
       fs::create_dir_all(&plugins).context("creating the plugin directory")?;
       install_bundled_file(loader, bundle.loader)?;
-      install_bundled_file(&plugins.join("fakenitro.js"), bundle.plugin)?;
+      for (name, bytes) in bundle.plugins {
+         install_bundled_file(&plugins.join(name), bytes)?;
+      }
       install_bundled_file(&home.join("LICENSE.txt"), bundle.license)?;
       Ok(())
    }
@@ -601,15 +619,36 @@ mod windows {
          .is_some_and(|(a, b)| a == b)
    }
 
+   fn update_or_use_cache(
+      home: &Path,
+      dll: &Path,
+      site: &str,
+      allow_cache: bool,
+   ) -> misstep::Result<()> {
+      if let Err(err) = update(home, dll, site)
+         && !(allow_cache && is_loader(dll))
+      {
+         return Err(err.context("downloading phoenix.dll"));
+      }
+      Ok(())
+   }
+
+   fn version_stamp(site: &str, version: &str) -> String {
+      format!("{site}\n{version}")
+   }
+
    /// Downloads `phoenix.dll` when the site's loader version differs from the
    /// one recorded beside it. A running Discord keeps the old DLL mapped,
    /// which Windows lets us rename but not overwrite.
-   fn update(home: &Path, dll: &Path) -> misstep::Result<()> {
-      let site = site()?;
+   fn update(home: &Path, dll: &Path, site: &str) -> misstep::Result<()> {
       let manifest = crate::http::text(&format!("{site}/version.json"), Duration::from_secs(10))?;
       let version = loader_version(&manifest).context("version.json has no loader")?;
       let stamp = home.join("version.txt");
-      if dll.is_file() && fs::read_to_string(&stamp).is_ok_and(|have| have.trim() == version) {
+      let expected_stamp = version_stamp(site, version);
+      if fs::read_to_string(&stamp).is_ok_and(|have| {
+         have.trim() == expected_stamp || (UPDATE_URL.is_none() && have.trim() == version)
+      }) && is_loader(dll)
+      {
          return Ok(());
       }
       // Per process, so a second launch mid-download writes its own file.
@@ -632,9 +671,9 @@ mod windows {
       }
       // A captive portal or a wrong deploy still writes its body here;
       // swapping that in would leave Discord without a working DLL.
-      if !is_loader(&fresh) {
+      if !fs::read(&fresh).is_ok_and(|bytes| image_version(&bytes) == Some(version)) {
          let _ = fs::remove_file(&fresh);
-         misstep::bail!("the downloaded phoenix.dll is not a Windows loader");
+         misstep::bail!("the downloaded phoenix.dll does not match build {version}");
       }
       let old = home.join("phoenix.dll.old");
       let _ = fs::remove_file(&old);
@@ -654,19 +693,33 @@ mod windows {
          misstep::bail!("installing phoenix.dll failed: {install}");
       }
       let _ = fs::remove_file(&old);
-      fs::write(stamp, version)?;
+      fs::write(stamp, expected_stamp)?;
       Ok(())
    }
 
    /// Whether `path` is a Windows PE image carrying the loader's version
    /// marker.
    fn is_loader(path: &Path) -> bool {
-      fs::read(path).is_ok_and(|bytes| {
-         bytes.starts_with(b"MZ")
-            && bytes
-               .windows(16)
-               .any(|window| window == b"phoenix-version:")
-      })
+      fs::read(path).is_ok_and(|bytes| image_version(&bytes).is_some())
+   }
+
+   fn image_version(bytes: &[u8]) -> Option<&str> {
+      const MARKER: &[u8] = b"phoenix-version:";
+      if !bytes.starts_with(b"MZ") {
+         return None;
+      }
+      bytes.windows(MARKER.len())
+         .enumerate()
+         .filter(|(_, window)| *window == MARKER)
+         .find_map(|(start, _)| {
+            let tail = &bytes[start + MARKER.len()..];
+            let version = tail.get(..tail.iter().take(64).position(|&byte| byte == b';')?)?;
+            (!version.is_empty() && version.iter().all(|byte| {
+               byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')
+            }))
+            .then(|| str::from_utf8(version).ok())
+            .flatten()
+         })
    }
 
    /// `"loader": "<version>"` from `version.json`.
@@ -716,6 +769,20 @@ mod windows {
             Some("2026.11.23.2353-b51d77c")
          );
          assert_eq!(super::loader_version("{}"), None);
+      }
+
+      #[test]
+      fn reads_only_complete_loader_markers() {
+         let version = "2026.11.23.2353-b51d77c";
+         let image = format!("MZ\0phoenix-version:\0\0;\0phoenix-version:{version};");
+         assert_eq!(super::image_version(image.as_bytes()), Some(version));
+         for invalid in [
+            b"phoenix-version:1;".as_slice(),
+            b"MZphoenix-version:1",
+            b"MZphoenix-version:;",
+         ] {
+            assert_eq!(super::image_version(invalid), None);
+         }
       }
 
       #[test]

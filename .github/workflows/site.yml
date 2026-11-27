@@ -90,6 +90,8 @@ jobs:
         with:
           path: dist
   deploy:
+    # The fork publishes its Windows feed through windows-release.yml.
+    if: github.repository != 'Loukious/sunbird'
     needs: build
     runs-on: ubuntu-latest
     permissions:

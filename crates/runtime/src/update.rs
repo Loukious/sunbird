@@ -25,7 +25,10 @@ use crate::Notice;
 /// This build's version, `<UTC commit date>-<short hash>` (`build.rs`).
 pub const VERSION: &str = env!("PHOENIX_VERSION");
 pub const SITE: &str = "https://sunbird.tools/";
-pub const ASSETS: &str = "https://assets.sunbird.tools/";
+pub const ASSETS: &str = match option_env!("SUNBIRD_UPDATE_URL") {
+   Some(url) => url,
+   None => "https://assets.sunbird.tools/",
+};
 
 /// Where `bundle-plugins.ts` reads the version from the loader the site ships.
 #[used]
