@@ -24,6 +24,7 @@ mod modal;
 mod os;
 mod settings;
 mod staff;
+#[cfg(windows)] mod stream_audio;
 #[cfg(windows)] mod stream_quality;
 #[cfg(windows)] mod voice_quality;
 
@@ -135,6 +136,10 @@ pub fn prepare(#[cfg(windows)] home: &Path) -> Result<(), Error> {
    #[cfg(windows)]
    stream_quality::install(&image);
    #[cfg(windows)]
+   if let Err(err) = stream_audio::install(&image) {
+      log::warn!("screen-share audio: {err}");
+   }
+   #[cfg(windows)]
    voice_quality::install(&image);
    <os::Os as os::DesktopOs>::install(&image);
    let registry = phoenix_runtime::hook(&image);
@@ -238,6 +243,7 @@ impl Platform for Desktop {
       #[cfg(windows)]
       {
          js::stream_quality(ctx, plugin, api)?;
+         js::screenshare(ctx, plugin, api)?;
          js::voice_quality(ctx, plugin, api)?;
          appearance::enable(plugin);
       }

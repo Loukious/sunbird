@@ -1015,6 +1015,19 @@ declare namespace Phoenix {
       /// Enable additional built-in choices in the stream quality picker.
       setAdditionalPresets(enabled: boolean): void;
     };
+    /// Native outgoing screen-share quality controls on Windows.
+    readonly screenshare?: {
+      readonly videoQuality?: boolean;
+      configure(enabled: boolean, minimumKbps: number, targetKbps: number, maximumKbps: number, fps: number): boolean;
+      /** Set the codec's requested target and an additional network bitrate ceiling. Zero uses Discord's value. */
+      configureEncoder?(targetKbps: number, capKbps: number): void;
+      /** Set the fixed interval in milliseconds. Zero restores Discord's interval. */
+      setKeyframeIntervalMs?(intervalMs: number): void;
+      /** Configure outgoing shared audio. Zero and auto use Discord's settings. */
+      configureAudio?(kbps: number, channels: "auto" | "mono" | "stereo"): boolean;
+      setFrameDropBypass?(bypass: boolean): void;
+      setPacerDrainMbps?(mbps: 0 | 5 | 10 | 15 | 20): void;
+    };
     /// Native Windows voice controls exposed to the Voice Quality plugin.
     readonly voiceQuality?: {
       readonly bitrate: boolean;

@@ -100,6 +100,61 @@ pub fn stream_quality<'js>(
 }
 
 #[cfg(windows)]
+pub fn screenshare<'js>(ctx: &Ctx<'js>, plugin: &str, api: &Object<'js>) -> rquickjs::Result<()> {
+   use crate::stream_quality as stream;
+
+   if plugin != "better-screenshare" {
+      return Ok(());
+   }
+   let video = stream::video_available();
+   let frame_drop = stream::frame_drop_available();
+   let pacer = stream::pacer_available();
+   let audio = crate::stream_audio::available();
+   if !(video || frame_drop || pacer || audio) {
+      return Ok(());
+   }
+   let screen = Object::new(ctx.clone())?;
+   screen.set("videoQuality", video)?;
+   screen.set(
+      "configure",
+      Function::new(ctx.clone(), stream::configure_video)?,
+   )?;
+   if stream::encoder_available() {
+      screen.set(
+         "configureEncoder",
+         Function::new(ctx.clone(), stream::configure_encoder)?,
+      )?;
+   }
+   if stream::keyframe_available() {
+      screen.set(
+         "setKeyframeIntervalMs",
+         Function::new(ctx.clone(), stream::set_keyframe_interval)?,
+      )?;
+   }
+   if audio {
+      screen.set(
+         "configureAudio",
+         Function::new(ctx.clone(), |kbps: u32, channels: String| {
+            crate::stream_audio::configure(kbps, &channels)
+         })?,
+      )?;
+   }
+   if frame_drop {
+      screen.set(
+         "setFrameDropBypass",
+         Function::new(ctx.clone(), stream::set_frame_drop)?,
+      )?;
+   }
+   if pacer {
+      screen.set(
+         "setPacerDrainMbps",
+         Function::new(ctx.clone(), stream::set_pacer_drain)?,
+      )?;
+   }
+   api.set("screenshare", screen)
+}
+
+#[cfg(windows)]
 pub fn voice_quality<'js>(ctx: &Ctx<'js>, plugin: &str, api: &Object<'js>) -> rquickjs::Result<()> {
    use crate::voice_quality::CaptureChannels;
    if plugin != "voice-quality" {
@@ -150,6 +205,14 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    };
    #[cfg(windows)]
    {
+      if name == "better-screenshare" {
+         crate::stream_quality::reset_video();
+         crate::stream_quality::configure_encoder(0, 0);
+         crate::stream_quality::set_keyframe_interval(0);
+         crate::stream_audio::reset();
+         crate::stream_quality::set_frame_drop(false);
+         crate::stream_quality::set_pacer_drain(0);
+      }
       if name == "voice-quality" {
          crate::voice_quality::reset();
       }
