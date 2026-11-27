@@ -476,6 +476,65 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                phoenix_sigs::desktop_stream_quality::locate(image)
                   .map(|found| format!("{} (boost tier {})", at(found.check), found.max_tier)),
             );
+            report(
+               "screen share options",
+               phoenix_sigs::desktop_stream_quality::outgoing_video(image)
+                  .map(|found| format!("{} (DesktopVideoQuality)", at(found.serialize))),
+            );
+            let sender = phoenix_sigs::desktop_stream_quality::native_send(image);
+            report(
+               "screen-share sender",
+               sender
+                  .as_ref()
+                  .map(|found| {
+                     format!(
+                        "{} (bitrate cap {}, options {})",
+                        at(found.configure),
+                        at(found.cap),
+                        at(found.options)
+                     )
+                  })
+                  .map_err(Clone::clone),
+            );
+            report(
+               "screen-share encoder",
+               sender
+                  .clone()
+                  .and_then(|found| {
+                     phoenix_sigs::desktop_stream_quality::encoder_quality(image, found)
+                  })
+                  .map(|found| {
+                     format!(
+                        "{} (network cap {})",
+                        at(found.parameters),
+                        at(found.network_call)
+                     )
+                  }),
+            );
+            report(
+               "screen-share keyframe interval",
+               sender
+                  .and_then(|found| {
+                     phoenix_sigs::desktop_stream_quality::keyframe_interval(image, found)
+                  })
+                  .map(at),
+            );
+            report(
+               "frame-drop bypass",
+               phoenix_sigs::desktop_stream_quality::frame_drop(image).map(|found| {
+                  format!(
+                     "{} (calls {}, {})",
+                     at(found.predicate),
+                     at(found.calls[0]),
+                     at(found.calls[1])
+                  )
+               }),
+            );
+            report(
+               "pacer drain",
+               phoenix_sigs::desktop_stream_quality::pacer_drain(image)
+                  .map(|found| format!("{} (rate +{:#x})", at(found.entry), found.rate)),
+            );
             let opus = phoenix_sigs::desktop_voice::bitrate(image);
             report(
                "voice bitrate",
@@ -488,6 +547,20 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                      at(found.opus_slot)
                   )
                }),
+            );
+            report(
+               "screen-share audio",
+               opus
+                  .and_then(|found| {
+                     phoenix_sigs::desktop_stream_quality::shared_audio(image, &found)
+                  })
+                  .map(|found| {
+                     format!(
+                        "{} (Opus encode slot {})",
+                        at(found.call),
+                        at(found.encode_slot)
+                     )
+                  }),
             );
             report(
                "voice stereo",
