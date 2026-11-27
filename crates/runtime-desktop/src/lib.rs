@@ -25,6 +25,7 @@ mod os;
 mod settings;
 mod staff;
 #[cfg(windows)] mod stream_quality;
+#[cfg(windows)] mod voice_quality;
 
 use std::{
    ffi::c_void,
@@ -133,6 +134,8 @@ pub fn prepare(#[cfg(windows)] home: &Path) -> Result<(), Error> {
    appearance::install(&image, home);
    #[cfg(windows)]
    stream_quality::install(&image);
+   #[cfg(windows)]
+   voice_quality::install(&image);
    <os::Os as os::DesktopOs>::install(&image);
    let registry = phoenix_runtime::hook(&image);
    if registry.is_ok() {
@@ -235,6 +238,7 @@ impl Platform for Desktop {
       #[cfg(windows)]
       {
          js::stream_quality(ctx, plugin, api)?;
+         js::voice_quality(ctx, plugin, api)?;
          appearance::enable(plugin);
       }
       js::ui::desktop_patch_api(ctx, plugin, api, messages)
