@@ -1015,6 +1015,17 @@ declare namespace Phoenix {
       /// Enable additional built-in choices in the stream quality picker.
       setAdditionalPresets(enabled: boolean): void;
     };
+    /// Native Windows voice controls exposed to the Voice Quality plugin.
+    readonly voiceQuality?: {
+      readonly bitrate: boolean;
+      readonly channels: boolean;
+      readonly forceStereo: boolean;
+      readonly sampleRate: boolean;
+      configure(kbps: number, channels: "auto" | "mono" | "stereo", sampleRate48kHz: boolean): boolean;
+      setHighPassBypass?(bypass: boolean): void;
+      /** Apply channel-aware microphone gain from 1 to 10 and bypass the high-pass filter. Zero restores Discord's gain. */
+      setMicrophoneGain?(gain: number): void;
+    };
     /// Observes a hook point after the client handled it.
     on<P>(sig: Sig<P>, listener: (payload: P) => void): void;
     hook<P>(sig: Sig<P>, hooks: Hooks<P>): void;

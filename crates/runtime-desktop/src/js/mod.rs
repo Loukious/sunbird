@@ -107,6 +107,48 @@ pub fn stream_quality<'js>(
    api.set("streamQuality", quality)
 }
 
+#[cfg(windows)]
+pub fn voice_quality<'js>(ctx: &Ctx<'js>, plugin: &str, api: &Object<'js>) -> rquickjs::Result<()> {
+   use crate::voice_quality::CaptureChannels;
+   if plugin != "voice-quality" {
+      return Ok(());
+   }
+   let controls = crate::voice_quality::controls();
+   let quality = Object::new(ctx.clone())?;
+   quality.set("bitrate", controls.bitrate)?;
+   quality.set(
+      "channels",
+      controls.channels != CaptureChannels::Unavailable,
+   )?;
+   quality.set(
+      "forceStereo",
+      controls.channels == CaptureChannels::MonoAndStereo,
+   )?;
+   quality.set("sampleRate", controls.sample_rate)?;
+   if crate::voice_quality::high_pass_available() {
+      quality.set(
+         "setHighPassBypass",
+         Function::new(ctx.clone(), crate::voice_quality::set_high_pass)?,
+      )?;
+   }
+   if crate::voice_quality::microphone_gain_available() {
+      quality.set(
+         "setMicrophoneGain",
+         Function::new(ctx.clone(), crate::voice_quality::set_microphone_gain)?,
+      )?;
+   }
+   quality.set(
+      "configure",
+      Function::new(
+         ctx.clone(),
+         |kbps: u32, channels: String, sample_rate: bool| {
+            crate::voice_quality::configure(kbps, &channels, sample_rate)
+         },
+      )?,
+   )?;
+   api.set("voiceQuality", quality)
+}
+
 /// Drops the accessories, member decorations, context menu actions, open page
 /// callbacks, emoji pick handlers and hidden counts `name` registered and
 /// redraws Discord without them.
@@ -116,6 +158,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    };
    #[cfg(windows)]
    {
+      if name == "voice-quality" {
+         crate::voice_quality::reset();
+      }
       let mut owners = registry.stream_quality.borrow_mut();
       if owners.remove(name) {
          crate::stream_quality::unlock(!owners.is_empty());

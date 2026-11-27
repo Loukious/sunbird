@@ -476,6 +476,62 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                phoenix_sigs::desktop_stream_quality::locate(image)
                   .map(|found| format!("{} (boost tier {})", at(found.check), found.max_tier)),
             );
+            let opus = phoenix_sigs::desktop_voice::bitrate(image);
+            report(
+               "voice bitrate",
+               opus.as_ref().map_err(Clone::clone).map(|found| {
+                  format!(
+                     "{} (Opus init {}, setter {}, slot {})",
+                     at(found.entry),
+                     at(found.opus_init),
+                     at(found.opus_setter),
+                     at(found.opus_slot)
+                  )
+               }),
+            );
+            report(
+               "voice stereo",
+               phoenix_sigs::desktop_voice::codecs(image)
+                  .map(|found| format!("{} (stereo +{:#x})", at(found.entry), found.stereo)),
+            );
+            report(
+               "voice capture",
+               phoenix_sigs::desktop_voice::capture(image).map(|found| {
+                  format!(
+                     "{} (rate +{:#x}, channels +{:#x})",
+                     at(found.entry),
+                     found.sample_rate,
+                     found.channels
+                  )
+               }),
+            );
+            let filter = phoenix_sigs::desktop_voice::high_pass(image);
+            report(
+               "microphone high-pass",
+               filter.map(|found| {
+                  format!(
+                     "node {}, capture {}, APM call {}",
+                     at(found.node),
+                     at(found.capture),
+                     at(found.apm_call)
+                  )
+               }),
+            );
+            report(
+               "microphone gain",
+               phoenix_sigs::desktop_voice::microphone_gain(image)
+                  .map(|found| format!("capture {}, call {}", at(found.process), at(found.site))),
+            );
+            report(
+               "microphone mono downmix",
+               phoenix_sigs::desktop_voice::mono_downmix(image).map(|found| {
+                  format!(
+                     "{} (multichannel +{:#x})",
+                     at(found.entry),
+                     found.multichannel
+                  )
+               }),
+            );
          }
          let json = desktop::message_json(image);
          report(
