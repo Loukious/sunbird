@@ -1071,6 +1071,44 @@ const STUB_PAGE: usize = 0x1000;
 #[cfg(any(windows, target_os = "linux"))]
 const TRAMPOLINE_AT: usize = 0x100;
 
+/// Redirects a verified direct Win64 call, using a nearby stub if needed.
+///
+/// # Safety
+///
+/// The detour has the original callee's ABI and no thread can execute the
+/// call while its displacement is being written.
+#[cfg(windows)]
+pub unsafe fn redirect_call(
+   image: &Image<'static>,
+   site: usize,
+   original: usize,
+   detour: usize,
+) -> Result<(), Error> {
+   let refuse = |message: &str| {
+      Error::Attach {
+         backend: "direct call",
+         target:  site,
+         message: message.to_owned(),
+      }
+   };
+   let code = image.read(site, 5).ok_or(Error::Unmapped { addr: site })?;
+   if call_target(image, code, site) != Some((5, original)) {
+      return Err(refuse("the original callee changed"));
+   }
+   let relative = |target: usize| i32::try_from(target.checked_signed_diff(site + 5)?).ok();
+   let displacement = if let Some(displacement) = relative(detour) {
+      displacement
+   } else {
+      let stub = alloc_near(site).ok_or_else(|| refuse("no free memory near the call"))?;
+      let code = absolute_jump(detour);
+      // SAFETY: the fresh stub is executable and large enough for the jump.
+      unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len()) };
+      relative(stub).ok_or_else(|| refuse("stub is outside call range"))?
+   };
+   // SAFETY: the caller excludes execution of the call during installation.
+   unsafe { image.write_code(site + 1, &displacement.to_le_bytes()) }
+}
+
 /// Installs a verified Windows detour when its prologue contains a relative call.
 ///
 /// # Safety
