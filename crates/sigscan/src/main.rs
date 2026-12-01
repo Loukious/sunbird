@@ -8,7 +8,8 @@
 //! - `strings <text>`: where `text` sits, the code that loads it, and the
 //!   function around each load.
 //! - `scan <pattern>`: where a byte pattern like `48 8D ?? 05` matches in code.
-//! - `refs <addr>`: the code and pointers that reference `addr`.
+//! - `refs <addr> [end]`: the code and pointers that reference `addr`, or any
+//!   of `addr..end`.
 //! - `check`: runs every locator the runtime uses on this file's platform and
 //!   exits 1 if any misses, so a new Discord build can be vetted before
 //!   shipping against it.
@@ -41,16 +42,27 @@ use phoenix_sigs::{
       BinaryFile,
       Machine,
    },
-   gateway_send::DesktopGatewaySend,
+   gateway_send::{
+      DesktopGatewayRecv,
+      DesktopGatewaySend,
+   },
    http::DesktopHttpTransport,
+   index::{
+      Index,
+      Isa,
+   },
    ios,
-   mobile,
+   locate::{
+      self,
+      Family,
+      LOCATORS,
+   },
    registry::GatewayRegistry,
 };
 
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
-                     main.jsbundle> \
-                     [check | strings <text> | refs <addr> | dis <addr> [count]]";
+                     main.jsbundle> [check | strings <text> | refs <addr> [end] | dis <addr> \
+                     [count] | explain <addr> | ops <addr> [count] | source <path suffix>]";
 
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
@@ -80,18 +92,61 @@ fn main() -> misstep::Result<()> {
       arm64: parsed.machine() == Machine::Aarch64,
    };
    match args.get(1).map(String::as_str) {
-      None => dump(image),
+      None => dump(image, tools.arm64),
       Some("check") => {
-         check(
-            image,
-            parsed.machine(),
-            matches!(parsed, BinaryFile::MachO(_)),
-         )
+         let macho = matches!(parsed, BinaryFile::MachO(_));
+         let family = if parsed.machine() == Machine::X86_64
+            || parsed.machine() == Machine::Aarch64 && !image.find_bytes(DESKTOP_GATE).is_empty()
+         {
+            Family::Desktop
+         } else {
+            Family::Mobile
+         };
+         let ix = Index::new(image, isa_of(image, parsed.machine()));
+         check(image, &ix, family, parsed.machine(), macho)
+      },
+      Some("ops") => {
+         let ix = Index::new(image, isa_of(image, parsed.machine()));
+         let at = addr(2)?;
+         let count = args
+            .get(3)
+            .map_or(Ok(24), |count| count.parse::<usize>())
+            .context(USAGE)?;
+         let end = ix.function(at).map_or(at + count * 4, |func| func.end);
+         for step in phoenix_sigs::index::op::decode(image, ix.isa, at, end)
+            .iter()
+            .take(count)
+         {
+            println!("{:#x}  {:?}", step.at, step.op);
+         }
+         Ok(())
+      },
+      Some("source") => {
+         let ix = Index::new(image, isa_of(image, parsed.machine()));
+         for func in ix.source(args.get(2).context(USAGE)?) {
+            let callees = func
+               .calls()
+               .iter()
+               .map(|at| format!("{at:#x}"))
+               .collect::<Vec<String>>();
+            println!(
+               "{func:?} {} bytes, {} callers, calls {}",
+               func.size(),
+               func.callers().len(),
+               callees.join(" ")
+            );
+         }
+         Ok(())
+      },
+      Some("explain") => {
+         let ix = Index::new(image, isa_of(image, parsed.machine()));
+         explain(&ix, addr(2)?, base);
+         Ok(())
       },
       Some("strings") => tools.strings(args.get(2).context(USAGE)?),
       Some("scan") => tools.scan(&args[2..].join(" ")),
       Some("refs") => {
-         tools.refs(addr(2)?);
+         tools.refs(addr(2)?, args.get(3).map(|_| addr(3)).transpose()?);
          Ok(())
       },
       Some("dis") => {
@@ -112,13 +167,87 @@ fn main() -> misstep::Result<()> {
    }
 }
 
-/// A string only the desktop clients carry, which tells macOS Phoenix from
-/// iOS's `PhoenixFatClient`; both are arm64 Mach-O.
-const MACOS_DESKTOP: &[u8] = b"DESKTOP_ACCESS_GATE_TITLE";
+const fn isa_of(image: &Image<'_>, machine: Machine) -> Isa {
+   match machine {
+      Machine::X86_64 => {
+         Isa::X86_64 {
+            win64: image.pdata.is_some(),
+         }
+      },
+      Machine::Aarch64 => Isa::Aarch64,
+      Machine::Arm => Isa::Thumb2,
+   }
+}
+
+/// What the function holding `addr` is reachable from: the panic locations,
+/// literals and callsites it loads, and its callers and callees.
+fn explain(ix: &Index<'_>, addr: usize, base: usize) {
+   let Some(func) = ix.function(addr) else {
+      println!("{addr:#x} is in no function");
+      return;
+   };
+   let locations = ix
+      .locations()
+      .map(|loc| {
+         (
+            loc.file.slot,
+            format!("{}:{}", ix.str_of(loc.file), loc.line),
+         )
+      })
+      .collect::<HashMap<usize, String>>();
+   let describe = |target: usize| -> String {
+      if let Some(location) = locations.get(&target) {
+         return format!("panic {location}");
+      }
+      let bytes = ix.image.read(target, 48).unwrap_or_default();
+      let text = bytes
+         .iter()
+         .take_while(|byte| byte.is_ascii_graphic() || **byte == b' ')
+         .map(|&byte| char::from(byte))
+         .collect::<String>();
+      if text.len() >= 4 {
+         format!("str {text:?}")
+      } else if ix.image.is_code(target) {
+         "code".to_owned()
+      } else {
+         "data".to_owned()
+      }
+   };
+   let rva = |at: usize| at.wrapping_sub(base);
+   let callers = func.callers();
+   println!(
+      "{:#x} (+{:#x}), {} bytes, {} callers, {} calls",
+      func.start,
+      rva(func.start),
+      func.size(),
+      callers.len(),
+      func.calls().len(),
+   );
+   for caller in callers.iter().take(8) {
+      println!("  caller {:#x}, {} bytes", caller.start, caller.size());
+   }
+   for target in func.loads() {
+      println!("  loads {target:#x} {}", describe(target));
+   }
+   for callee in func.calls() {
+      let size = ix.function(callee).map_or(0, |callee| callee.size());
+      println!("  calls {callee:#x}, {size} bytes");
+   }
+}
+
+/// A string only the desktop clients carry, which tells arm64 Desktop Phoenix
+/// on macOS and Linux from the arm64 mobile clients.
+const DESKTOP_GATE: &[u8] = b"DESKTOP_ACCESS_GATE_TITLE";
 
 /// Runs every locator for `machine` and prints what each found.
 #[expect(clippy::too_many_lines, reason = "one report per locator")]
-fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()> {
+fn check(
+   image: &Image<'_>,
+   ix: &Index<'_>,
+   family: Family,
+   machine: Machine,
+   macho: bool,
+) -> misstep::Result<()> {
    let mut missed = 0;
    let mut report = |name: &str, found: Found<String>| {
       match found {
@@ -130,13 +259,21 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
       }
    };
    let at = |addr: usize| format!("{addr:#x}");
-   let registry = GatewayRegistry::locate(image).map_err(|err| err.to_string());
+   let registry = ix.registry();
    report(
       "gateway registry",
       registry
          .as_ref()
          .map(|registry| format!("{} events", registry.iter().count()))
          .map_err(Clone::clone),
+   );
+   report(
+      "handler ok word",
+      registry
+         .as_ref()
+         .map_err(Clone::clone)
+         .and_then(|registry| registry.ok_word(image, ix.isa))
+         .map(|word| format!("{word:#x}")),
    );
    match machine {
       Machine::X86_64 => {
@@ -147,16 +284,12 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                desktop::windows_restart_script(image).map(at),
             );
          }
-         let prologues = desktop::Prologues::of(abi);
          let http = DesktopHttpTransport::locate(image);
          report(
             "http transport",
             http.as_ref().map_err(Clone::clone).and_then(|http| {
-               prologues
-                  .frame
-                  .at(image, http.send_fn)
-                  .then(|| format!("{} request {:x?}", at(http.send_fn), http.request))
-                  .ok_or_else(|| "send prologue changed".to_owned())
+               desktop::entry_moved(image, http.send_fn)
+                  .map(|_| format!("{} request {:x?}", at(http.send_fn), http.request))
             }),
          );
          report(
@@ -180,6 +313,17 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             }),
          );
          report(
+            "gateway receive",
+            DesktopGatewayRecv::locate(image).map(|recv| {
+               recv
+                  .streams
+                  .iter()
+                  .map(|stream| format!("{} ({} slots)", at(stream.poll_next), stream.slots.len()))
+                  .collect::<Vec<_>>()
+                  .join(", ")
+            }),
+         );
+         report(
             "host allocator",
             match http
                .as_ref()
@@ -200,57 +344,15 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             },
          );
          report("settings layer", desktop::settings_layer(image).map(at));
-         report("access gate", desktop::access_gate(image).map(at));
+         report("animation frame", desktop::animation_frame(image).map(at));
+         report("notification gate", desktop::notification_gate(image).map(at));
          if abi == x86::Abi::SysV {
             report(
-               "wayland frame",
-               desktop::wayland_frame(image).map(|found| {
-                  format!(
-                     "{} (force_render +{:#x}, ping {})",
-                     at(found.frame),
-                     found.force_render,
-                     at(found.ping)
-                  )
-               }),
+               "va scaler lookup",
+               desktop::va_scaler_lookup(image).map(|skip| at(skip.at)),
             );
          }
-         report(
-            "staff flag",
-            desktop::staff(image).map(|field| format!("{field:x?}")),
-         );
-         report(
-            "settings label",
-            desktop::settings_label_parts(image)
-               .map(|label| format!("{} (id {})", at(label.name), at(label.id))),
-         );
-         report(
-            "settings visibility",
-            desktop::settings_visibility(image).map(at),
-         );
-         report(
-            "settings section",
-            desktop::settings_section(image)
-               .map(|section| format!("{} (page +{:#x})", at(section.func), section.page_offset)),
-         );
-         let gpui = desktop::gpui(image);
-         // The runtime skips message accessories without the text and push
-         // primitives, so a miss here is a miss of the builders.
-         report(
-            "gpui builders",
-            gpui.as_ref().map_err(Clone::clone).and_then(|gpui| {
-               match (gpui.div_push_any, gpui.str_into_any) {
-                  (Some(push), Some(text)) => {
-                     Ok(format!(
-                        "{} (push_any {}, str_into_any {})",
-                        at(gpui.div_new),
-                        at(push),
-                        at(text)
-                     ))
-                  },
-                  (push, text) => Err(format!("push_any {push:x?}, str_into_any {text:x?}")),
-               }
-            }),
-         );
+         let gpui = locate::gpui::gpui(ix);
          let layouts = gpui
             .as_ref()
             .map_err(|_| "needs the builders".to_owned())
@@ -269,6 +371,17 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                .map(|l| format!("{:x?}", l.style))
                .map_err(|_| "needs the layouts".to_owned()),
          );
+         if abi == x86::Abi::Win64 {
+            report(
+               "hover style",
+               gpui.as_ref()
+                  .ok()
+                  .zip(layouts.as_ref().ok())
+                  .ok_or_else(|| "needs the GPUI builders and layouts".to_owned())
+                  .and_then(|(gpui, layout)| locate::gpui::hover_style(ix, gpui, layout))
+                  .map(|hover| format!("slot +{:#x}, initializer {}", hover.slot, at(hover.default))),
+            );
+         }
          report(
             "member row",
             desktop::member_row(image).map(|row| {
@@ -302,38 +415,19 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             desktop::svg_builders(image).map(|svg| format!("{svg:x?}")),
          );
          report("asset loader", desktop::asset_load(image).map(at));
-         let row = desktop::message_row(image);
          report(
-            "message row",
-            row.as_ref()
-               .map(|row| format!("{} (id +{:#x})", at(row.func), row.msg_id_offset))
-               .map_err(Clone::clone),
-         );
-         report(
-            "message body",
-            row.as_ref()
-               .map_err(|_| "needs the message row".to_owned())
-               .and_then(|row| desktop::message_body(image, row.func))
-               .map(|body| {
-                  format!(
-                     "{} (id +{:#x}, colors +{:#x})",
-                     at(body.func),
-                     body.msg_id_offset,
-                     body.row_colors_offset
-                  )
-               }),
-         );
-         report(
-            "optimistic delete",
-            registry
+            "img builders",
+            layouts
                .as_ref()
-               .map_err(|_| "needs the registry".to_owned())
-               .and_then(|registry| {
-                  let id = registry.id("MESSAGE_DELETE").ok_or("no MESSAGE_DELETE")?;
-                  desktop::optimistic_delete(image, registry.entry(id).handler)
-               })
-               .map(at),
+               .map_err(|_| "needs the layouts".to_owned())
+               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
+               .map(|img| format!("{img:x?}")),
          );
+         report(
+            "icon names",
+            desktop::icon_names(image).map(|names| format!("{} names", names.len())),
+         );
+         let row = locate::message::message_row(ix);
          report(
             "message context menu",
             desktop::message_context_menu(image).map(|menu| {
@@ -360,14 +454,12 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                })
                .map(|m| {
                   format!(
-                     "overlay={}, push={}, new={}, into_any={}, div_id={}, val=+{:#x}, \
-                      mouse_down=+{:#x}, listener_push={}, is_hovered={}, propagate=+{:#x} {:x?}",
+                     "overlay={}, push={}, new={}, into_any={}, div_id={}, mouse_down=+{:#x}, listener_push={}, is_hovered={}, propagate=+{:#x} {:x?}",
                      at(m.overlay_render),
                      at(m.vec_push_any),
                      at(m.modal_new),
                      at(m.modal_into_any),
                      at(m.div_id),
-                     m.window_validation_offset,
                      m.dismiss.mouse_down_listeners,
                      at(m.dismiss.listener_push),
                      at(m.dismiss.hitbox_is_hovered),
@@ -391,50 +483,7 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                )
             }),
          );
-         report("media fetch", desktop::media_fetch(image).map(at));
          report("composer gift", desktop::composer_gift(image).map(at));
-         report(
-            "emoji check",
-            desktop::emoji_check(image).and_then(|check| {
-               prologues
-                  .emoji_check
-                  .at(image, check.func)
-                  .then(|| format!("{} (intention +{:#x})", at(check.func), check.intention))
-                  .ok_or_else(|| "prologue changed".to_owned())
-            }),
-         );
-         let pending = desktop::pending_counts(image);
-         let moved = |func: usize| {
-            desktop::entry_prologue(image, func)
-               .map(|prologue| format!("{} ({} bytes moved)", at(func), prologue.len))
-         };
-         report(
-            "pending counts",
-            pending.as_ref().map_err(Clone::clone).and_then(|found| {
-               Ok(format!(
-                  "badge {}, friend requests {}",
-                  moved(found.badge)?,
-                  moved(found.friend_requests)?
-               ))
-            }),
-         );
-         let friend_requests = pending
-            .as_ref()
-            .map(|found| found.friend_requests)
-            .map_err(|_| "needs the pending counts".to_owned());
-         report(
-            "home count",
-            friend_requests
-               .clone()
-               .and_then(|func| desktop::home_count(image, func))
-               .and_then(moved),
-         );
-         report(
-            "home badge",
-            friend_requests
-               .and_then(|func| desktop::home_badge(image, func))
-               .and_then(moved),
-         );
          if abi == x86::Abi::Win64 {
             report(
                "theme presets",
@@ -607,63 +656,85 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                }),
             );
          }
-         let json = desktop::message_json(image);
-         report(
-            "message json",
-            json
-               .as_ref()
-               .map(|found| {
-                  format!(
-                     "to_value {}, drop {}",
-                     at(found.to_value),
-                     at(found.drop_value)
-                  )
-               })
-               .map_err(Clone::clone),
-         );
+         let header = row
+            .as_ref()
+            .map_err(|_| "needs the message row".to_owned())
+            .and_then(|row| locate::message::message_body(ix, row.func))
+            .and_then(|body| desktop::message_header(image, body.func));
          report(
             "message header",
-            row.as_ref()
-               .map_err(|_| "needs the message row".to_owned())
-               .and_then(|row| desktop::message_body(image, row.func))
-               .and_then(|body| desktop::message_header(image, body.func))
-               .map(|header| {
-                  let sites = header
-                     .sites
-                     .iter()
-                     .map(|site| format!("{} [{}+{:#x}]", at(site.site), header.frame, site.slot))
-                     .collect::<Vec<_>>()
-                     .join(", ");
+            header.as_ref().map_err(Clone::clone).map(|header| {
+               let sites = header
+                  .sites
+                  .iter()
+                  .map(|site| format!("{} [{}+{:#x}]", at(site.site), header.frame, site.slot))
+                  .collect::<Vec<_>>()
+                  .join(", ");
+               format!(
+                  "name calls {sites}; child_node {}, svg_new {}, push_svg {}, leaf {:#x} (color \
+                   +{:#x})",
+                  at(header.child_node),
+                  at(header.svg.new),
+                  at(header.svg.push),
+                  header.svg.size,
+                  header.svg.color
+               )
+            }),
+         );
+         report(
+            "header text",
+            header
+               .as_ref()
+               .map_err(|_| "needs the message header".to_owned())
+               .and_then(|header| desktop::node_text(image, header))
+               .map(|text| {
                   format!(
-                     "name calls {sites}; child_node {}, svg_new {}, push_svg {}, leaf {:#x} \
-                      (color +{:#x})",
-                     at(header.child_node),
-                     at(header.svg.new),
-                     at(header.svg.push),
-                     header.svg.size,
-                     header.svg.color
+                     "node_new {}, text_color {}, push_text {}",
+                     at(text.new),
+                     at(text.color),
+                     at(text.push)
+                  )
+               }),
+         );
+         report(
+            "header name style",
+            header
+               .as_ref()
+               .map_err(|_| "needs the message header".to_owned())
+               .and_then(|header| desktop::name_style(image, header))
+               .map(|style| {
+                  format!(
+                     "typography {} style {:#x}, scale {}, line_height {} {}px",
+                     at(style.typography),
+                     style.style,
+                     at(style.scale),
+                     at(style.line_height),
+                     style.height
                   )
                }),
          );
       },
-      // macOS Phoenix, the desktop client built for arm64.
-      Machine::Aarch64 if macho && !image.find_bytes(MACOS_DESKTOP).is_empty() => {
-         report(
-            "malloc re-exec",
-            image
-               .find_bytes(phoenix_sigs::MACOS_REEXEC.as_bytes())
-               .first()
-               .map(|&found| at(found))
-               .ok_or_else(|| "the loader waits for a re-exec this build never does".to_owned()),
-         );
-         report(
-            "malloc settings",
-            image
-               .find_bytes(phoenix_sigs::MACOS_MALLOC.as_bytes())
-               .first()
-               .map(|&found| at(found))
-               .ok_or_else(|| "the loader can't tell a launch that never re-execs".to_owned()),
-         );
+      // Desktop Phoenix built for arm64, on macOS or Linux.
+      Machine::Aarch64 if !image.find_bytes(DESKTOP_GATE).is_empty() => {
+         // macOS re-execs itself with its malloc settings; Linux doesn't.
+         if macho {
+            report(
+               "malloc re-exec",
+               image
+                  .find_bytes(phoenix_sigs::MACOS_REEXEC.as_bytes())
+                  .first()
+                  .map(|&found| at(found))
+                  .ok_or_else(|| "the loader waits for a re-exec this build never does".to_owned()),
+            );
+            report(
+               "malloc settings",
+               image
+                  .find_bytes(phoenix_sigs::MACOS_MALLOC.as_bytes())
+                  .first()
+                  .map(|&found| at(found))
+                  .ok_or_else(|| "the loader can't tell a launch that never re-execs".to_owned()),
+            );
+         }
          let http = phoenix_sigs::macos::http_transport(image);
          report(
             "http transport",
@@ -699,6 +770,17 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             }),
          );
          report(
+            "gateway receive",
+            phoenix_sigs::macos::gateway_recv(image).map(|recv| {
+               recv
+                  .streams
+                  .iter()
+                  .map(|stream| format!("{} ({} slots)", at(stream.poll_next), stream.slots.len()))
+                  .collect::<Vec<_>>()
+                  .join(", ")
+            }),
+         );
+         report(
             "composer gift",
             phoenix_sigs::macos::composer_gift(image).map(|gift| {
                format!(
@@ -710,33 +792,10 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             }),
          );
          report(
-            "settings label",
-            phoenix_sigs::macos::settings_label_parts(image)
-               .map(|label| format!("{} (id {})", at(label.name), at(label.id))),
-         );
-         report(
-            "settings visibility",
-            phoenix_sigs::macos::settings_visibility(image)
-               .map(|guards| guards.into_iter().map(at).collect::<Vec<_>>().join(", ")),
-         );
-         report(
-            "settings section",
-            phoenix_sigs::macos::settings_section(image)
-               .map(|section| format!("{} (page +{:#x})", at(section.func), section.page_offset)),
-         );
-         report(
-            "staff flag",
-            phoenix_sigs::macos::staff(image).map(|field| format!("{field:x?}")),
-         );
-         report(
             "message context menu",
             phoenix_sigs::macos::message_context_menu(image).map(|menu| format!("{menu:x?}")),
          );
-         let gpui = phoenix_sigs::macos::gpui(image);
-         report(
-            "gpui builders",
-            gpui.clone().map(|gpui| format!("{gpui:x?}")),
-         );
+         let gpui = locate::gpui::gpui(ix);
          report(
             "host allocator",
             gpui
@@ -759,6 +818,21 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
          report(
             "settings layer",
             phoenix_sigs::macos::settings_layer(image).map(at),
+         );
+         report(
+            "animation frame",
+            phoenix_sigs::macos::animation_frame(image).map(at),
+         );
+         report(
+            "scale fade",
+            phoenix_sigs::macos::scale_fade(image).map(|sf| {
+               format!(
+                  "{} (loc {}) {:x?}",
+                  at(sf.into_any),
+                  sf.caller_loc.map_or_else(|| "none".to_owned(), at),
+                  sf.layout
+               )
+            }),
          );
          report(
             "native modal",
@@ -800,6 +874,14 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             phoenix_sigs::macos::asset_load(image).map(at),
          );
          report(
+            "img builders",
+            gpui_layout
+               .as_ref()
+               .map_err(|_| "needs gpui layouts".to_owned())
+               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
+               .map(|img| format!("{img:x?}")),
+         );
+         report(
             "mouse down",
             gpui_layout
                .as_ref()
@@ -819,59 +901,35 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             "dm row",
             phoenix_sigs::macos::dm_row(image).map(|row| format!("{row:x?}")),
          );
-         let row = phoenix_sigs::macos::message_row(image);
-         report(
-            "message row",
-            row.as_ref()
-               .map(|row| format!("{row:x?}"))
-               .map_err(Clone::clone),
-         );
-         report(
-            "message body",
-            row.and_then(|row| phoenix_sigs::macos::message_body(image, row.func))
-               .map(|body| format!("{body:x?}")),
-         );
-         report(
-            "media fetch",
-            phoenix_sigs::macos::media_fetch(image).map(at),
-         );
-         report(
-            "optimistic delete",
-            registry
-               .as_ref()
-               .map_err(|_| "needs the registry".to_owned())
-               .and_then(|registry| {
-                  let id = registry.id("MESSAGE_DELETE").ok_or("no MESSAGE_DELETE")?;
-                  phoenix_sigs::macos::optimistic_delete(image, registry.entry(id).handler)
-               })
-               .map(|funcs| funcs.into_iter().map(at).collect::<Vec<_>>().join(", ")),
-         );
          report(
             "message json",
             phoenix_sigs::macos::message_writer(image).map(|found| format!("{found:x?}")),
          );
-         report(
-            "access gate",
-            phoenix_sigs::macos::access_gate(image).map(at),
-         );
-         report(
-            "access enforced",
-            phoenix_sigs::macos::access_read(image)
-               .and_then(|read| phoenix_sigs::macos::access_enforced(image, read))
-               .map(at),
-         );
-         report(
-            "pages under frame",
-            phoenix_sigs::macos::pages_under_frame(image).map(at),
-         );
-         report(
-            "emoji check",
-            phoenix_sigs::macos::emoji_check(image).map(|found| format!("{found:x?}")),
-         );
-         report(
-            "relaunch script",
-            phoenix_sigs::macos::relaunch_script(image).map(at),
-         );
+         if macho {
+            report(
+               "access enforced",
+               phoenix_sigs::macos::access_read(image)
+                  .and_then(|read| phoenix_sigs::macos::access_enforced(image, read))
+                  .map(at),
+            );
+            report(
+               "pages under frame",
+               phoenix_sigs::macos::pages_under_frame(image).map(at),
+            );
+            report(
+               "relaunch script",
+               phoenix_sigs::macos::relaunch_script(image).map(at),
+            );
+         } else {
+            report(
+               "access enforced",
+               phoenix_sigs::locate::elf_access_enforced(ix).map(|func| at(func.start)),
+            );
+            report(
+               "va scaler",
+               phoenix_sigs::macos::va_scaler_lookup(image).map(|skip| at(skip.at)),
+            );
+         }
       },
       Machine::Aarch64 if macho => {
          report(
@@ -894,20 +952,27 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
          });
          report(
             "access gate",
-            ios::access_gate(image).map(|[a, b]| format!("{a:#x}, {b:#x}")),
+            locate::mobile::access_gate(ix)
+               .map(|[first, second]| format!("{first:#x}, {second:#x}")),
          );
       },
-      Machine::Aarch64 => {
-         report(
-            "staff flag",
-            mobile::staff_aarch64(image).map(|field| format!("{field:x?}")),
-         );
-         report("emoji check", mobile::emoji_aarch64(image).map(at));
-      },
-      Machine::Arm => {
-         report("staff check", mobile::staff_arm(image).map(at));
-         report("emoji check", mobile::emoji_arm(image).map(at));
-      },
+      Machine::Aarch64 | Machine::Arm => {},
+   }
+   if family == Family::Desktop && !macho && image.pdata.is_none() {
+      report(
+         "wayland frame",
+         locate::wayland_frame(ix).map(|found| format!("{found:x?}")),
+      );
+      report(
+         "primary display",
+         locate::linux_primary_display(ix).map(|found| format!("{found:x?}")),
+      );
+   }
+   for locator in LOCATORS
+      .iter()
+      .filter(|locator| locator.families.contains(&family))
+   {
+      report(locator.name, (locator.run)(ix));
    }
    if missed > 0 {
       return Err(misstep::Report::msg(format!(
@@ -917,7 +982,7 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
    Ok(())
 }
 
-fn dump(image: &Image<'_>) -> misstep::Result<()> {
+fn dump(image: &Image<'_>, arm64: bool) -> misstep::Result<()> {
    match image.build_id {
       Some(id) => println!("{} build {id}", image.file_name()),
       None => println!("{} without a build ID", image.file_name()),
@@ -948,7 +1013,7 @@ fn dump(image: &Image<'_>) -> misstep::Result<()> {
 
       println!("   {:<40} {:#010x}{note}", entry.name, entry.handler);
    }
-   let http = if image.function_starts.is_some() {
+   let http = if arm64 {
       phoenix_sigs::macos::http_transport(image)
    } else {
       DesktopHttpTransport::locate(image)
@@ -1083,15 +1148,16 @@ impl Tools<'_> {
       }
    }
 
-   fn refs(&self, target: usize) {
+   fn refs(&self, target: usize, end: Option<usize>) {
+      let end = end.unwrap_or(target + 1);
       if self.arm64 {
-         self.print_arm64_refs(target..target + 1);
+         self.print_arm64_refs(target..end);
          for pointer in self.image.pointers_to(target).into_iter().take(64) {
             println!("   pointer at {}", self.at(pointer));
          }
          return;
       }
-      let code = x86::code_refs(self.image, target..target + 1);
+      let code = x86::code_refs(self.image, target..end);
       let pointers = self.image.pointers_to(target);
       println!(
          "{}: {} code refs, {} pointers",

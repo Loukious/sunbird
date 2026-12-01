@@ -10,6 +10,7 @@
 use std::{
    collections::HashMap,
    sync::{
+      Arc,
       LazyLock,
       Mutex,
       PoisonError,
@@ -25,7 +26,13 @@ use std::{
    },
 };
 
-use crate::fetch::Response;
+use crate::{
+   fetch::Response,
+   permissions::{
+      Permission,
+      Permissions,
+   },
+};
 
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 pub const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -54,6 +61,40 @@ pub enum DiscordError {
    Declined,
    #[error("phoenix has not started")]
    NotStarted,
+   #[error("this client has no command layer, or no account has signed in yet")]
+   NoCommands,
+   #[error("{name} waits on Discord's async runtime, which plugins cannot run yet")]
+   CommandPending { name: String },
+   #[error("{name}: {message}")]
+   Command { name: String, message: String },
+}
+
+/// libdiscord's named command `name` with `args` (a JSON object), through
+/// the client's own command runner. Returns the command's `ok` value as JSON.
+pub fn command(name: &str, args: &str) -> Result<String, DiscordError> {
+   #[derive(serde::Deserialize)]
+   #[serde(untagged)]
+   enum Reply {
+      Ok { ok: serde_json::Value },
+      Err { error: String },
+   }
+   let failed = |message: String| {
+      DiscordError::Command {
+         name: name.to_owned(),
+         message,
+      }
+   };
+   let mut request = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(args)
+      .map_err(|err| failed(format!("arguments are not a JSON object: {err}")))?;
+   request.insert("type".to_owned(), name.into());
+   let reply = crate::platform()
+      .ok_or(DiscordError::NotStarted)?
+      .command(name, &serde_json::Value::Object(request).to_string())?;
+   match serde_json::from_str::<Reply>(&reply) {
+      Ok(Reply::Ok { ok }) => Ok(ok.to_string()),
+      Ok(Reply::Err { error }) => Err(failed(error)),
+      Err(_) => Err(failed("the reply has neither ok nor error".to_owned())),
+   }
 }
 
 /// Rust-side filter for `phoenix.discord.onRequest` and `onResponse` so
@@ -95,9 +136,19 @@ impl RequestFilter {
 }
 
 struct RequestHook {
-   pub id:     u64,
-   pub plugin: String,
-   pub filter: RequestFilter,
+   id:          u64,
+   plugin:      String,
+   filter:      RequestFilter,
+   permissions: Arc<Permissions>,
+   /// `DiscordWrite` for request hooks, which can change what goes out, and
+   /// `DiscordRead` for response hooks.
+   needs:       Permission,
+}
+
+impl RequestHook {
+   fn matches(&self, method: &str, path: &str) -> bool {
+      self.filter.matches(method, path) && self.permissions.allows(self.needs)
+   }
 }
 
 static REQUEST_HOOKS: LazyLock<Mutex<Vec<RequestHook>>> = LazyLock::new(Mutex::default);
@@ -137,10 +188,14 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 /// A request whose response `onResponse` hooks wait for.
 pub struct InFlight {
-   method: String,
-   path:   String,
-   hooks:  Vec<u64>,
-   at:     Instant,
+   method:  String,
+   path:    String,
+   hooks:   Vec<u64>,
+   /// The platform's own change to the body, made before the hooks run.
+   rewrite: Option<fn(Vec<u8>) -> Vec<u8>>,
+   at:      Instant,
+   /// Its id in the debug shell's network log.
+   logged:  Option<u64>,
 }
 
 /// By the platform's id for the request.
@@ -172,6 +227,12 @@ fn record_session(url: &str, headers: &[(String, String)]) {
       base: base.to_owned(),
       headers,
    });
+}
+
+/// Whether one of Discord's own API requests has carried a session yet.
+#[must_use]
+pub fn signed_in() -> bool {
+   SESSION.lock().unwrap_or_else(PoisonError::into_inner).is_some()
 }
 
 /// Keeps the session of one of Discord's own API requests and runs matching
@@ -211,9 +272,70 @@ pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
          method: method.to_owned(),
          path: path.to_owned(),
          hooks,
+         rewrite: None,
          at: Instant::now(),
+         logged: None,
       }
    })
+}
+
+/// Like [`watch_response`], with `rewrite` changing the body before any hook
+/// sees it.
+#[must_use]
+pub fn watch_rewritten(
+   method: &str,
+   url: &str,
+   rewrite: fn(Vec<u8>) -> Vec<u8>,
+) -> Option<InFlight> {
+   let path = api_path(url)?;
+   Some(InFlight {
+      method:  method.to_owned(),
+      path:    path.to_owned(),
+      hooks:   matching_response_hooks(method, path),
+      rewrite: Some(rewrite),
+      at:      Instant::now(),
+      logged:  None,
+   })
+}
+
+/// Logs one of Discord's own requests in the debug shell's network log.
+///
+/// While the shell is on, logs the headers and body it goes out with (the
+/// credential headers masked) and ties it to `watched`, or a watch with no
+/// hooks, so its response is logged too.
+#[must_use]
+pub fn watch_logged(
+   method: &str,
+   url: &str,
+   headers: &[(String, String)],
+   body: &[u8],
+   watched: Option<InFlight>,
+) -> Option<InFlight> {
+   let Some(path) = api_path(url) else {
+      return watched;
+   };
+   let Some(id) = crate::traffic::start(method, path, headers, body) else {
+      return watched;
+   };
+   let mut in_flight = watched.unwrap_or_else(|| {
+      InFlight {
+         method:  method.to_owned(),
+         path:    path.to_owned(),
+         hooks:   Vec::new(),
+         rewrite: None,
+         at:      Instant::now(),
+         logged:  None,
+      }
+   });
+   in_flight.logged = Some(id);
+   Some(in_flight)
+}
+
+/// Logs the response headers of a request [`watch_logged`] logged.
+pub fn log_response_headers(in_flight: &InFlight, headers: &[(String, String)]) {
+   if let Some(id) = in_flight.logged {
+      crate::traffic::response_headers(id, headers);
+   }
 }
 
 /// Holds `in_flight` until [`take_response`] asks for request `id`.
@@ -246,6 +368,16 @@ pub fn take_response(id: u64) -> Option<InFlight> {
 /// body to deliver, the originals when they take longer than 4 seconds. Blocks.
 #[must_use]
 pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
+   if let Some(id) = in_flight.logged {
+      crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
+   }
+   let body = match in_flight.rewrite {
+      Some(rewrite) => rewrite(body),
+      None => body,
+   };
+   if in_flight.hooks.is_empty() {
+      return (status, body);
+   }
    let original = body.clone();
    let (sender, receiver) = mpsc::channel::<(i32, Vec<u8>)>();
    crate::intercept_response(
@@ -304,9 +436,20 @@ pub struct Authorization {
    pub response_type: String,
 }
 
-pub fn add_request_hook(id: u64, plugin: String, filter: RequestFilter) {
+pub fn add_request_hook(
+   id: u64,
+   plugin: String,
+   filter: RequestFilter,
+   permissions: Arc<Permissions>,
+) {
    let mut hooks = REQUEST_HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
-   hooks.push(RequestHook { id, plugin, filter });
+   hooks.push(RequestHook {
+      id,
+      plugin,
+      filter,
+      permissions,
+      needs: Permission::DiscordWrite,
+   });
    REQUEST_HOOK_COUNT.store(hooks.len(), Ordering::Relaxed);
 }
 
@@ -322,11 +465,23 @@ pub fn forget_request_hooks(plugin: &str) {
    REQUEST_HOOK_COUNT.store(hooks.len(), Ordering::Relaxed);
 }
 
-pub fn add_response_hook(id: u64, plugin: String, filter: RequestFilter) {
+pub fn add_response_hook(
+   id: u64,
+   plugin: String,
+   filter: RequestFilter,
+   permissions: Arc<Permissions>,
+   needs: Permission,
+) {
    let mut hooks = RESPONSE_HOOKS
       .lock()
       .unwrap_or_else(PoisonError::into_inner);
-   hooks.push(RequestHook { id, plugin, filter });
+   hooks.push(RequestHook {
+      id,
+      plugin,
+      filter,
+      permissions,
+      needs,
+   });
    RESPONSE_HOOK_COUNT.store(hooks.len(), Ordering::Relaxed);
 }
 
@@ -355,7 +510,7 @@ pub fn matching_request_hooks(method: &str, path: &str) -> Vec<u64> {
    let hooks = REQUEST_HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
    hooks
       .iter()
-      .filter(|hook| hook.filter.matches(method, path))
+      .filter(|hook| hook.matches(method, path))
       .map(|hook| hook.id)
       .collect()
 }
@@ -371,7 +526,7 @@ pub fn matching_response_hooks(method: &str, path: &str) -> Vec<u64> {
       .unwrap_or_else(PoisonError::into_inner);
    hooks
       .iter()
-      .filter(|hook| hook.filter.matches(method, path))
+      .filter(|hook| hook.matches(method, path))
       .map(|hook| hook.id)
       .collect()
 }

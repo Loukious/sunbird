@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+base64       = { workspace = true }
 crc32fast    = { workspace = true }
 flate2       = { default-features = false, features = [ "zlib-rs" ], version = "1" }
 flub         = { workspace = true }
@@ -14,7 +15,9 @@ memchr       = { workspace = true }
 misstep      = { workspace = true }
 object       = { workspace = true }
 phoenix-sigs = { features = [ "file" ], workspace = true }
+phoenix-wire = { workspace = true }
 rsa          = { default-features = false, features = [ "sha2", "std" ], version = "0.9" }
+serde        = { workspace = true }
 serde_json   = { workspace = true }
 sha2         = { default-features = false, version = "0.10" }
 

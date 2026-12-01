@@ -40,11 +40,13 @@ use phoenix_runtime::{
       DiscordError,
       RequestAction,
       api_path,
+      log_response_headers,
       observe_request,
       run_response_hooks,
       session_request,
       take_response,
       track_response,
+      watch_logged,
       watch_response,
    },
    fetch::{
@@ -53,19 +55,19 @@ use phoenix_runtime::{
       Response,
    },
 };
-use phoenix_sigs::{
-   desktop,
-   http::{
-      self,
-      DesktopHttpTransport,
-   },
+use phoenix_sigs::http::{
+   self,
+   DesktopHttpTransport,
 };
 use serde::Deserialize;
 
-use crate::modal::{
-   self,
-   ChoiceOption,
-   ModalSection,
+use crate::{
+   commands,
+   modal::{
+      self,
+      ChoiceOption,
+      ModalSection,
+   },
 };
 
 /// Standard HTTP/1.x `http::header::StandardHeader` names in discriminant
@@ -267,7 +269,10 @@ struct BufferedResult {
    status:  u16,
    _pad:    [u8; 6],
 }
-const _: () = assert!(size_of::<BufferedResult>() == http::BUFFERED_RESULT_SIZE);
+const _: () = assert!(
+   size_of::<BufferedResult>() == http::BUFFERED_RESULT_SIZE
+      && size_of::<RawHeaderMap>() == size_of::<[u64; 12]>()
+);
 
 impl BufferedResult {
    const PENDING_TAG: u64 = u64::MAX - 1;
@@ -458,11 +463,16 @@ unsafe extern "C" fn owned_bytes_drop(data: *mut (), _ptr: *const u8, _len: usiz
 // Vtable installation & detours
 // ---------------------------------------------------------------------------
 
+/// Whether [`install`] hooked Discord's HTTP send.
+pub fn hooked() -> bool {
+   INSTALLED.get().is_some()
+}
+
 /// Locates Desktop Phoenix's `ReqwestTransport` and `SendFuture` vtable slots
 /// and installs request/response interception.
 pub fn install(image: &Image<'static>) {
    let found = if crate::X86_CODE {
-      DesktopHttpTransport::locate(image)
+      crate::located::get("http::transport", || DesktopHttpTransport::locate(image))
    } else {
       phoenix_sigs::macos::http_transport(image)
    };
@@ -490,21 +500,14 @@ pub fn install(image: &Image<'static>) {
    // It opens with the same register saves and `sub rsp` as a render frame.
    // SAFETY: runs from `prepare` before Discord's own code, and `send_detour`
    // matches `send`'s Rust ABI.
-   let pro = desktop::Prologues::of(phoenix_hook::x86::Abi::of(image)).frame;
-   let trampoline = match unsafe {
-      image.hook_entry(
-         found.send_fn,
-         pro.pattern,
-         pro.len,
-         send_detour as *const () as usize,
-      )
-   } {
-      Ok(trampoline) => trampoline,
-      Err(err) => {
-         log::warn!("discord desktop: HTTP send not hooked: {err}");
-         return;
-      },
-   };
+   let trampoline =
+      match unsafe { image.hook_entry(found.send_fn, send_detour as *const () as usize) } {
+         Ok(trampoline) => trampoline,
+         Err(err) => {
+            log::warn!("discord desktop: HTTP send not hooked: {err}");
+            return;
+         },
+      };
    // SAFETY: `DesktopHttpTransport::locate` verified every target against
    // `.pdata`, and the trampoline replays `send`'s prologue.
    let poll = match found.response {
@@ -704,7 +707,20 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
          }
 
          if installed.poll.is_some() {
-            watched = watch_response(&method, &url);
+            let sent = if req_ref.body.tag == 1 {
+               // SAFETY: `tag == 1` is `Body::Bytes`, the original or the one
+               // a hook just put in its place.
+               unsafe { read_bytes(&req_ref.body.bytes) }
+            } else {
+               &[]
+            };
+            watched = watch_logged(
+               &method,
+               &url,
+               &headers,
+               sent,
+               commands::watch(&method, &url).or_else(|| watch_response(&method, &url)),
+            );
          }
       }))
       .is_err()
@@ -748,6 +764,10 @@ unsafe fn buffered_poll_detour(future: *mut c_void, cx: *mut c_void) -> Buffered
             unsafe { slice::from_raw_parts(result.body.ptr, result.body.len) }.to_vec()
          };
          let orig_len = old_body.len();
+         // SAFETY: an `Ok` buffered result opens with the response's
+         // `http::HeaderMap`, the request's type and size.
+         let received = unsafe { read_headers(&*result.headers.as_ptr().cast::<RawHeaderMap>()) };
+         log_response_headers(&in_flight, &received);
          let (new_status, new_body) =
             run_response_hooks(in_flight, i32::from(result.status), old_body);
          if let Ok(status) = u16::try_from(new_status) {
@@ -1052,6 +1072,11 @@ pub fn send_channel_id(path: &str) -> Option<&str> {
 /// Desktop has no composer hook, so `phoenix.messages.onSend` runs on the
 /// request that posts a message, before the shared request hooks.
 fn observe(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> RequestAction {
+   if let Some(action) =
+      api_path(url).and_then(|path| commands::intercept(method, path, body))
+   {
+      return action;
+   }
    let channel = api_path(url)
       .filter(|_| method.eq_ignore_ascii_case("POST"))
       .and_then(send_channel_id);
@@ -1084,6 +1109,7 @@ pub fn send(
       method: method.to_owned(),
       headers: merged,
       body: (!body.is_empty()).then_some(body),
+      follow_redirects: true,
    };
    fetch::send(&request).map_err(|err| {
       DiscordError::Network {

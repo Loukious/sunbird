@@ -5,12 +5,14 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 
-[target.'cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+[target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+crc32fast          = { workspace = true }
 flub               = { workspace = true }
 log                = { workspace = true }
 phoenix-hook       = { workspace = true }
 phoenix-runtime    = { features = [ "sqlite" ], workspace = true }
 phoenix-sigs       = { workspace = true }
+phoenix-themes     = { workspace = true }
 phoenix-ui-desktop = { workspace = true }
 rquickjs           = { workspace = true }
 serde              = { workspace = true }
@@ -20,7 +22,7 @@ serde_json         = { workspace = true }
 image-webp = "0.2.4"
 windows-sys = { features = [ "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging" ], version = "0.61" }
 
-[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = { workspace = true }
 
 [lints]

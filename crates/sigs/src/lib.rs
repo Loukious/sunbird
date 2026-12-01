@@ -8,25 +8,30 @@
 
 use std::ffi::c_void;
 
-#[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+#[cfg(desktop_locators)]
 pub mod desktop;
 #[cfg(target_arch = "x86_64")] pub mod desktop_appearance;
 #[cfg(target_arch = "x86_64")]
 pub mod desktop_stream_quality;
 #[cfg(target_arch = "x86_64")] pub mod desktop_voice;
 #[cfg(feature = "file")] pub mod file;
-#[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+#[cfg(desktop_locators)]
 pub mod gateway_send;
-#[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+#[cfg(desktop_locators)]
 pub mod http;
+pub mod index;
 pub mod ios;
-#[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+pub mod locate;
+#[cfg(desktop_locators)]
 pub mod macos;
-pub mod mobile;
 pub mod registry;
 
 /// What a locator found, or why this build does not match it.
 pub type Found<T> = Result<T, String>;
+
+/// A hash of the locators' and decoders' sources, so what a locator found on
+/// a build is only reused by the code that found it.
+pub const SOURCE: &str = env!("PHOENIX_SIGS_SOURCE");
 
 /// The only match, or how many there were.
 fn one<T: Copy>(what: &str, found: &[T]) -> Found<T> {
@@ -38,7 +43,9 @@ fn one<T: Copy>(what: &str, found: &[T]) -> Found<T> {
 
 /// `flag_override: Option<_>` in the store state, as the byte offsets of its
 /// tag and value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct StaffField {
    pub tag:   usize,
    pub value: usize,
@@ -49,10 +56,10 @@ pub struct StaffField {
    target_os = "windows",
    target_os = "ios",
    target_os = "macos",
-   all(target_os = "linux", target_arch = "x86_64")
+   target_os = "linux"
 )))]
 pub const LIBRARIES: &[&str] = &["liblibdiscord_wasm_host.so", "libstand_in.so"];
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 pub const LIBRARIES: &[&str] = &["discord-phoenix", "libstand_in.so"];
 #[cfg(target_os = "ios")]
 pub const LIBRARIES: &[&str] = &["PhoenixFatClient"];
@@ -77,7 +84,11 @@ pub const MACOS_MALLOC: &str = "MallocNanoZone";
 
 /// Name of the plugin bundle the patcher stores next to the loader in the APK's
 /// native library directory, a JSON object of plugin name to source.
+///
+/// Wasm plugins sit under their name plus [`WASM_SUFFIX`], as base64.
 pub const PLUGIN_BUNDLE: &str = "libplm.plugins.so";
+
+pub const WASM_SUFFIX: &str = ".wasm";
 
 /// Offset of the handler pointer in a gateway registry entry `{name ptr, name
 /// len, handler}`.
@@ -108,55 +119,41 @@ pub struct GatewayEvent {
    pub rest: [u64; REST_WORDS],
 }
 
-/// The Rust `Result` a handler returns through a hidden pointer:
-/// - 96 bytes (12 words) on Desktop Phoenix (`Discord.exe`, Linux
-///   `discord-phoenix`, macOS `Discord`), with `Ok` niche `u64::MAX - 1`
-///   (`0xffff_ffff_ffff_fffe`)
-/// - 32 bytes (4 words) on mobile 64-bit, with `Ok` niche `u64::MAX`
-/// - 16 bytes (2 words) on armeabi-v7a, with `Ok` niche `u64::MAX`
+/// The Rust `Result` a handler returns through a hidden pointer.
+///
+/// It is 96 bytes on Desktop Phoenix (`Discord.exe`, Linux `discord-phoenix`,
+/// macOS `Discord`), 32 on mobile 64-bit and 16 on armeabi-v7a. Its first word
+/// is the `Ok` niche [`GatewayRegistry::ok_word`](registry::GatewayRegistry::ok_word)
+/// reads, which moves between builds.
 #[cfg(any(
    target_os = "windows",
    target_os = "macos",
-   all(target_os = "linux", target_arch = "x86_64")
+   target_os = "linux"
 ))]
 pub const RESULT_WORDS: usize = 12;
 #[cfg(not(any(
    target_os = "windows",
    target_os = "macos",
-   all(target_os = "linux", target_arch = "x86_64"),
-   target_arch = "arm"
+   target_os = "linux"
 )))]
 pub const RESULT_WORDS: usize = 4;
-#[cfg(target_arch = "arm")]
-pub const RESULT_WORDS: usize = 2;
-
-#[cfg(any(
-   target_os = "windows",
-   target_os = "macos",
-   all(target_os = "linux", target_arch = "x86_64")
-))]
-const OK_TAG: u64 = u64::MAX - 1;
-#[cfg(not(any(
-   target_os = "windows",
-   target_os = "macos",
-   all(target_os = "linux", target_arch = "x86_64")
-)))]
-const OK_TAG: u64 = u64::MAX;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct HandlerResult(pub [u64; RESULT_WORDS]);
+pub struct HandlerResult(pub [usize; RESULT_WORDS]);
 
 impl HandlerResult {
-   pub const OK: Self = {
+   /// A success whose first word is `ok`.
+   #[must_use]
+   pub const fn ok(ok: usize) -> Self {
       let mut words = [0; RESULT_WORDS];
-      words[0] = OK_TAG;
+      words[0] = ok;
       Self(words)
-   };
+   }
 
    #[must_use]
-   pub const fn is_ok(&self) -> bool {
-      self.0[0] == OK_TAG
+   pub const fn is(&self, ok: usize) -> bool {
+      self.0[0] == ok
    }
 }
 
@@ -170,28 +167,22 @@ mod tests {
 
    #[test]
    fn handler_result_abi_matches_target() {
-      assert!(HandlerResult::OK.is_ok());
-      let mut err = HandlerResult::OK;
-      err.0[0] = 0;
-      assert!(!err.is_ok());
       #[cfg(any(
          target_os = "windows",
          target_os = "macos",
-         all(target_os = "linux", target_arch = "x86_64")
+         target_os = "linux"
       ))]
-      {
-         assert_eq!(size_of::<HandlerResult>(), 96);
-         assert_eq!(HandlerResult::OK.0[0], 0xFFFF_FFFF_FFFF_FFFE);
-      }
-      #[cfg(not(any(
-         target_os = "windows",
-         target_os = "macos",
-         all(target_os = "linux", target_arch = "x86_64"),
-         target_arch = "arm"
-      )))]
-      {
-         assert_eq!(size_of::<HandlerResult>(), 32);
-         assert_eq!(HandlerResult::OK.0[0], u64::MAX);
-      }
+      assert_eq!(size_of::<HandlerResult>(), 96);
+      #[cfg(all(
+         target_pointer_width = "64",
+         not(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux"
+         ))
+      ))]
+      assert_eq!(size_of::<HandlerResult>(), 32);
+      #[cfg(target_arch = "arm")]
+      assert_eq!(size_of::<HandlerResult>(), 16);
    }
 }

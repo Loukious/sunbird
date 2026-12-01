@@ -27,23 +27,22 @@ static LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Scans Discord synchronously from `prepare` so `flag_override` is ready
 /// before the first gateway event fires.
-pub fn prepare(image: &Image<'_>) {
-   LOCATED.get_or_init(|| locate(image));
+pub fn prepare(ix: &crate::located::LazyIndex<'_>) {
+   LOCATED.get_or_init(|| locate(ix));
 }
 
+/// Locates on its own index when [`prepare`] did not run.
 pub fn start(image: &'static Image<'static>) {
-   LOCATED.get_or_init(|| locate(image));
+   LOCATED.get_or_init(|| locate(&crate::located::LazyIndex::new(image)));
 }
 
-fn locate(image: &Image<'_>) -> Option<Field> {
-   let located = if crate::X86_CODE {
-      phoenix_sigs::desktop::staff(image)
-   } else {
-      phoenix_sigs::macos::staff(image)
-   };
-   let field = located
-      .inspect_err(|err| log::warn!("staff: {err}, leaving flag_override as is"))
-      .ok()?;
+fn locate(ix: &crate::located::LazyIndex<'_>) -> Option<Field> {
+   let field = crate::located::get("locate::staff::staff", || {
+      phoenix_sigs::locate::staff::staff(ix)
+   })
+   .inspect_err(|err| log::warn!("staff: {err}, leaving flag_override as is"))
+   .ok()?
+   .field;
    log::info!(
       "staff: located flag_override at tag={:#x} value={:#x}",
       field.tag,

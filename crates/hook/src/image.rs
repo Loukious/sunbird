@@ -1,7 +1,10 @@
+#[cfg(any(x86_desktop, arm64_desktop))]
+use std::ptr::NonNull;
 use std::{
    borrow::Cow,
    fmt,
    path::Path,
+   sync::LazyLock,
 };
 #[cfg(unix)]
 use std::{
@@ -40,10 +43,10 @@ use crate::pattern::Pattern;
 static PROTECT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `jmp [rip]` followed by its 8-byte target.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-pub(crate) const ABSOLUTE_JUMP_LEN: usize = 14;
+#[cfg(x86_desktop)]
+pub(crate) const ABSOLUTE_JUMP_LEN: usize = crate::x86::ENTRY_JUMP_LEN;
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(x86_desktop)]
 pub(crate) fn absolute_jump(to: usize) -> [u8; ABSOLUTE_JUMP_LEN] {
    let mut jump = [0; ABSOLUTE_JUMP_LEN];
    jump[..2].copy_from_slice(&[0xFF, 0x25]);
@@ -196,6 +199,7 @@ impl Segment<'_> {
 /// relocations applied so pointer slots hold the addresses code would see.
 pub struct Image<'a> {
    pub path:            String,
+   pub format:          Format,
    pub build_id:        Option<BuildId>,
    pub segments:        Vec<Segment<'a>>,
    /// Address of `.eh_frame_hdr`, from `PT_GNU_EH_FRAME`.
@@ -214,6 +218,14 @@ pub struct Image<'a> {
    /// Mach-O `LC_FUNCTION_STARTS`, the only function table a Mach-O carries
    /// without parsing `__unwind_info`.
    pub function_starts: Option<FunctionStarts>,
+}
+
+/// The object format an image was loaded from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+   Elf,
+   MachO,
+   Pe,
 }
 
 /// Where an image's `LC_FUNCTION_STARTS` data sits, decoded on first use, since
@@ -318,8 +330,7 @@ impl Image<'static> {
                   .to_string_lossy()
                   .into_owned()
             };
-            let mut build_id = None;
-            let mut segments = Vec::new();
+            let (mut build_id, mut segments) = (None, Vec::new());
             // `(fileoff - vmaddr)` of `__LINKEDIT` and `__TEXT`'s vmaddr, so a
             // file offset there maps to memory; then the starts' file range.
             let (mut linkedit, mut text, mut starts) = (None, None, None);
@@ -383,6 +394,7 @@ impl Image<'static> {
             };
             Some(Image {
                path,
+               format: Format::MachO,
                build_id,
                segments,
                eh_frame_hdr: None,
@@ -435,12 +447,13 @@ impl Image<'static> {
 /// [`swap_protected`] for code pages. A signed image's `__TEXT` never takes
 /// `PROT_WRITE`, its maximum protection is `r-x`, so each page is copied
 /// writable with `VM_PROT_COPY`, which drops its execute bit until it is
-/// restored.
+/// restored. Every other thread is suspended meanwhile, so none faults on the
+/// pages, and nothing allocates while they are, since one may hold malloc's
+/// lock.
 ///
 /// # Safety
 ///
-/// As [`swap_protected`], and no thread runs code on these pages until this
-/// returns, since they are not executable meanwhile.
+/// As [`swap_protected`].
 #[cfg(target_vendor = "apple")]
 unsafe fn swap_code(
    writes: &[(usize, usize)],
@@ -451,44 +464,118 @@ unsafe fn swap_code(
    const VM_PROT_WRITE: c_int = 2;
    const VM_PROT_COPY: c_int = 0x10;
 
-   let protect = |page: usize, prot: c_int| {
-      // SAFETY: `page` is a mapped page of this task the caller looked up.
-      let status = unsafe { vm_protect(mach_task_self_, page, page_size, 0, prot) };
-      if status == 0 {
-         Ok(())
-      } else {
-         Err(crate::Error::Protect {
-            addr:   page,
-            source: std::io::Error::other(format!("vm_protect returned {status}")),
-         })
-      }
-   };
+   // SAFETY: `page` is a mapped page of this task the caller looked up.
+   let protect =
+      |page: usize, prot: c_int| unsafe { vm_protect(mach_task_self_, page, page_size, 0, prot) };
 
    let _serial = PROTECT
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-   for (done, &(page, _)) in restore.iter().enumerate() {
-      if let Err(err) = protect(page, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) {
-         for &(page, prot) in &restore[..done] {
-            let _ = protect(page, prot);
+   let mut previous = Vec::with_capacity(writes.len());
+   let failed = {
+      let _others = Suspended::others(restore.first().map_or(0, |&(page, _)| page))?;
+      let failed = restore.iter().enumerate().find_map(|(done, &(page, _))| {
+         let status = protect(page, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+         (status != 0).then_some((done, page, status))
+      });
+      let writable = failed.map_or(restore.len(), |(done, ..)| done);
+      if failed.is_none() {
+         for &(slot, value) in writes {
+            // SAFETY: the caller guarantees aligned slots, now writable.
+            let slot = unsafe { AtomicUsize::from_ptr(slot as *mut usize) };
+            previous.push(slot.swap(value, Ordering::AcqRel));
          }
-         return Err(err);
+      }
+      for &(page, prot) in &restore[..writable] {
+         // SAFETY: `page` is mapped; drop stale instruction cache lines before
+         // restoring execute permission.
+         unsafe { sys_icache_invalidate(page as *mut c_void, page_size) };
+         protect(page, prot);
+      }
+      failed
+   };
+   match failed {
+      None => Ok(previous),
+      Some((_, page, status)) => {
+         Err(crate::Error::Protect {
+            addr:   page,
+            source: std::io::Error::other(format!("vm_protect returned {status}")),
+         })
+      },
+   }
+}
+
+/// Every thread of this task but the calling one, suspended until dropped. A
+/// thread started after the list is taken keeps running.
+#[cfg(target_vendor = "apple")]
+struct Suspended {
+   threads: *mut u32,
+   count:   u32,
+   this:    u32,
+}
+
+#[cfg(target_vendor = "apple")]
+impl Suspended {
+   fn others(page: usize) -> Result<Self, crate::Error> {
+      let (mut threads, mut count) = (std::ptr::null_mut(), 0);
+      // SAFETY: the kernel fills both out-parameters when it succeeds.
+      let status = unsafe { task_threads(mach_task_self_, &raw mut threads, &raw mut count) };
+      if status != 0 {
+         return Err(crate::Error::Protect {
+            addr:   page,
+            source: std::io::Error::other(format!("task_threads returned {status}")),
+         });
+      }
+      // SAFETY: no preconditions, and the right is released on drop.
+      let this = unsafe { mach_thread_self() };
+      let suspended = Self {
+         threads,
+         count,
+         this,
+      };
+      for &thread in suspended.threads() {
+         if thread != this {
+            // SAFETY: a thread port of this task the kernel just returned.
+            unsafe { thread_suspend(thread) };
+         }
+      }
+      Ok(suspended)
+   }
+
+   const fn threads(&self) -> &[u32] {
+      if self.threads.is_null() {
+         return &[];
+      }
+      // SAFETY: `task_threads` returned `count` ports at `threads`, released
+      // only on drop.
+      unsafe { std::slice::from_raw_parts(self.threads, self.count as usize) }
+   }
+}
+
+#[cfg(target_vendor = "apple")]
+impl Drop for Suspended {
+   fn drop(&mut self) {
+      for &thread in self.threads() {
+         // SAFETY: ports from `task_threads`, each suspended once by `others`
+         // unless it is this thread.
+         unsafe {
+            if thread != self.this {
+               thread_resume(thread);
+            }
+            mach_port_deallocate(mach_task_self_, thread);
+         }
+      }
+      // SAFETY: the array `task_threads` allocated in this task, no longer
+      // read, and the right `mach_thread_self` gave.
+      unsafe {
+         vm_deallocate(
+            mach_task_self_,
+            self.threads as usize,
+            self.count as usize * size_of::<u32>(),
+         );
+         mach_port_deallocate(mach_task_self_, self.this);
       }
    }
-   let previous = writes
-      .iter()
-      // SAFETY: the caller guarantees aligned slots, now writable.
-      .map(|&(slot, value)| {
-         unsafe { AtomicUsize::from_ptr(slot as *mut usize) }.swap(value, Ordering::AcqRel)
-      })
-      .collect();
-   for &(page, prot) in restore {
-      // SAFETY: `page` is mapped; drop stale instruction cache lines before
-      // restoring execute permission.
-      unsafe { sys_icache_invalidate(page as *mut c_void, page_size) };
-      let _ = protect(page, prot);
-   }
-   Ok(previous)
 }
 
 #[cfg(target_vendor = "apple")]
@@ -502,6 +589,12 @@ unsafe extern "C" {
       protection: c_int,
    ) -> c_int;
    fn sys_icache_invalidate(start: *mut c_void, len: usize);
+   fn task_threads(task: u32, threads: *mut *mut u32, count: *mut u32) -> c_int;
+   fn mach_thread_self() -> u32;
+   fn thread_suspend(thread: u32) -> c_int;
+   fn thread_resume(thread: u32) -> c_int;
+   fn mach_port_deallocate(task: u32, name: u32) -> c_int;
+   fn vm_deallocate(task: u32, address: usize, size: usize) -> c_int;
    fn vm_region_64(
       task: u32,
       address: *mut usize,
@@ -635,6 +728,7 @@ impl Image<'static> {
 
          let mut image = Image {
             path,
+            format: Format::Elf,
             build_id: None,
             segments: Vec::new(),
             eh_frame_hdr: None,
@@ -918,6 +1012,7 @@ impl Image<'static> {
 
       Some(Self {
          path,
+         format: Format::Pe,
          build_id: None,
          segments,
          eh_frame_hdr: None,
@@ -1043,59 +1138,13 @@ impl Image<'static> {
          writes.push((word, usize::from_le_bytes(current)));
       }
       // SAFETY: aligned words in this module, under the caller's guarantee.
-      unsafe { self.swap_words(&writes) }.map(drop)
-   }
-
-   /// Sends calls to the function at `addr` to `detour` with an absolute jump
-   /// over its first `prologue_len` bytes, and returns a trampoline that runs
-   /// those bytes and jumps back past them: the detour calls the trampoline to
-   /// reach the original. The detour can run as soon as the jump is written,
-   /// before this returns, so hook from `DllMain` or make it cope with a
-   /// trampoline not stored yet.
-   ///
-   /// `prologue` must match at `addr`, cover whole instructions with no
-   /// RIP-relative operands, and span at least the jump's 14 bytes, so the
-   /// displaced instructions run unchanged from the trampoline.
-   ///
-   /// # Safety
-   ///
-   /// `detour` has the function's exact ABI, and no thread runs the
-   /// function's first bytes while they are written.
-   #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-   pub unsafe fn hook_entry(
-      &self,
-      addr: usize,
-      prologue: Pattern,
-      prologue_len: usize,
-      detour: usize,
-   ) -> Result<usize, crate::Error> {
-      let refuse = |message: &str| {
-         crate::Error::Attach {
-            backend: "inline",
-            target:  addr,
-            message: message.to_owned(),
-         }
-      };
-      let displaced = self
-         .read(addr, prologue_len)
-         .ok_or(crate::Error::Unmapped { addr })?;
-      if prologue_len < ABSOLUTE_JUMP_LEN || prologue.find_in(displaced).first() != Some(&0) {
-         return Err(refuse("the prologue does not match"));
+      unsafe { self.swap_words(&writes) }?;
+      // SAFETY: the range was just written and stays mapped.
+      #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+      unsafe {
+         flush_icache(addr, bytes.len());
       }
-      if !crate::x86::relocatable(displaced, addr) {
-         return Err(refuse(
-            "the prologue does not end on an instruction, or moves badly",
-         ));
-      }
-      let mut code = displaced.to_vec();
-      code.extend(absolute_jump(addr + prologue_len));
-      let trampoline =
-         alloc_exec(0, code.len()).ok_or_else(|| refuse("no memory for the trampoline"))?;
-      // SAFETY: `trampoline` holds `code.len()` writable bytes.
-      unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), trampoline as *mut u8, code.len()) };
-      // SAFETY: forwarded from the caller.
-      unsafe { self.write_code(addr, &absolute_jump(detour)) }?;
-      Ok(trampoline)
+      Ok(())
    }
 
    /// Refuses, since the call-site hook only rewrites x86 calls. The macOS
@@ -1104,7 +1153,7 @@ impl Image<'static> {
    /// # Safety
    ///
    /// None, nothing is written.
-   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+   #[cfg(arm64_desktop)]
    pub unsafe fn hook_call(
       &self,
       site: usize,
@@ -1131,7 +1180,7 @@ impl Image<'static> {
    ///
    /// `detour` takes the target's arguments plus what `prefix` adds, and no
    /// thread runs the call while its displacement is written.
-   #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+   #[cfg(x86_desktop)]
    pub unsafe fn hook_call(
       &self,
       site: usize,
@@ -1201,71 +1250,106 @@ impl Image<'static> {
    }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(x86_desktop, arm64_desktop))]
 impl Image<'static> {
-   /// Sends calls to the function at `addr` to `detour` with an absolute jump
-   /// over its first four instructions, and returns a trampoline that runs
-   /// them, relocated, and jumps back past them: the detour calls the
-   /// trampoline to reach the original.
-   ///
-   /// `prologue` and `prologue_len` describe x86-64 code and are ignored: the
-   /// displaced instructions are decoded instead. A hook is refused when one
-   /// of them is a literal load, or when the function branches back into
-   /// them.
+   /// Sends calls to the function at `addr` to `detour` through sunhook, and
+   /// returns the entry that runs the original: the detour calls it to reach
+   /// the function. The detour can run as soon as the jump is written, before
+   /// this returns.
    ///
    /// # Safety
    ///
-   /// `detour` has the function's exact ABI, and no thread runs the
-   /// function's first bytes while they are written.
-   pub unsafe fn hook_entry(
+   /// `detour` has the function's exact ABI, and `addr` starts a function.
+   pub unsafe fn hook_entry(&self, addr: usize, detour: usize) -> Result<usize, crate::Error> {
+      use crate::Hook as _;
+
+      let (target, detour) = self.hook_targets(addr, detour)?;
+      // SAFETY: forwarded from the caller.
+      let hook = unsafe { crate::Inline::attach(target, detour) }?;
+      Ok(hook.original().addr().get())
+   }
+
+   /// Verifies the signature before attaching a Windows entry hook.
+   ///
+   /// # Safety
+   ///
+   /// The detour has the target function's ABI.
+   #[cfg(windows)]
+   pub unsafe fn hook_verified_entry(
       &self,
       addr: usize,
-      _prologue: Pattern,
-      _prologue_len: usize,
+      pattern: Pattern,
+      length: usize,
       detour: usize,
    ) -> Result<usize, crate::Error> {
-      // SAFETY: forwarded from the caller.
-      unsafe { self.hook_entry_with(addr, |_| Some(detour)) }
+      let code = self.read(addr, length).ok_or(crate::Error::Unmapped { addr })?;
+      if !pattern.find_in(code).starts_with(&[0]) {
+         return Err(crate::Error::Attach {
+            backend: "inline",
+            target: addr,
+            message: "the verified prologue changed".to_owned(),
+         });
+      }
+      // SAFETY: the locator checked the entry and the caller guarantees the ABI.
+      unsafe { self.hook_entry(addr, detour) }
    }
 
    /// Like [`Self::hook_entry`], but jumps through a tiny stub that passes the
-   /// trampoline address in `x3` before branching to `detour` (preserving
+   /// original's entry in `x3` before branching to `detour` (preserving
    /// `x0..=x2`), so a shared detour can forward to the specific hooked
    /// function's original entry.
    ///
    /// # Safety
    ///
    /// `detour` expects the function's arguments in `x0..=x2` plus the
-   /// trampoline address in `x3`, and no thread runs the function's first bytes
-   /// while they are written.
+   /// original's entry in `x3`, and `addr` starts a function.
+   #[cfg(arm64_desktop)]
    pub unsafe fn hook_entry_with_fallback(
       &self,
       addr: usize,
       detour: usize,
    ) -> Result<usize, crate::Error> {
-      // SAFETY: forwarded from the caller.
-      unsafe {
-         self.hook_entry_with(addr, |trampoline| {
-            jit_copy(&crate::arm64::pass_x3_stub(detour, trampoline))
-         })
-      }
+      use std::sync::atomic::AtomicPtr;
+
+      use crate::Hook as _;
+
+      let slot = Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut())));
+      let stub = jit_copy(&crate::arm64::pass_x3_stub(
+         detour,
+         std::ptr::from_ref(slot).addr(),
+      ))
+      .ok_or_else(|| {
+         crate::Error::Attach {
+            backend: "inline",
+            target:  addr,
+            message: "no memory for the detour stub".to_owned(),
+         }
+      })?;
+      let (target, stub) = self.hook_targets(addr, stub)?;
+      // SAFETY: forwarded from the caller, and sunhook fills `slot` before the
+      // jump to the stub is written.
+      let hook = unsafe { crate::Inline::attach_into(target, stub, slot) }?;
+      Ok(hook.original().addr().get())
    }
 
    /// Like [`Self::hook_entry`] for a function returning through `x8`:
    /// `detour` takes the return slot as its first argument, and so does the
-   /// returned original. Both thunks exist before the jump is written.
+   /// returned original. With `return_arg`, `detour` also gets the caller's
+   /// return address in that argument, as [`crate::arm64::sret_callee`] passes it.
    ///
    /// # Safety
    ///
    /// `detour` has the function's ABI with the return slot moved first, and
-   /// no thread runs the function's first bytes while they are written.
+   /// `addr` starts a function.
+   #[cfg(arm64_desktop)]
    pub unsafe fn hook_sret_entry(
       &self,
       addr: usize,
-      _prologue: Pattern,
-      _prologue_len: usize,
       detour: usize,
+      return_arg: Option<u32>,
    ) -> Result<usize, crate::Error> {
+      use crate::Hook as _;
+
       let no_memory = || {
          crate::Error::Attach {
             backend: "inline",
@@ -1273,91 +1357,55 @@ impl Image<'static> {
             message: "no memory for the sret thunks".to_owned(),
          }
       };
-      let entry = sret_callee(detour).ok_or_else(no_memory)?;
-      let mut original = None;
-      // SAFETY: forwarded from the caller.
-      unsafe {
-         self.hook_entry_with(addr, |trampoline| {
-            original = sret_caller(trampoline);
-            original.map(|_| entry)
-         })
-      }?;
-      original.ok_or_else(no_memory)
+      let entry =
+         jit_copy(&crate::arm64::sret_callee(detour, return_arg)).ok_or_else(no_memory)?;
+      let (target, entry) = self.hook_targets(addr, entry)?;
+      // SAFETY: forwarded from the caller, `entry` moves `x8` first.
+      let hook = unsafe { crate::Inline::attach(target, entry) }?;
+      if let Some(original) = sret_caller(hook.original().addr().get()) {
+         return Ok(original);
+      }
+      // SAFETY: the caller hooks before any thread reaches `addr`, so none is
+      // inside the detour or the trampoline yet.
+      unsafe { hook.detach() }?;
+      Err(no_memory())
    }
 
-   unsafe fn hook_entry_with(
+   pub(crate) fn hook_targets(
       &self,
       addr: usize,
-      make_entry: impl FnOnce(usize) -> Option<usize>,
-   ) -> Result<usize, crate::Error> {
-      use crate::arm64::{
-         self,
-         Insn,
-         JUMP_LEN,
-      };
-
-      let refuse = |message: &str| {
-         crate::Error::Attach {
-            backend: "inline",
-            target:  addr,
-            message: message.to_owned(),
-         }
-      };
-      let displaced = self
-         .read(addr, JUMP_LEN)
+      detour: usize,
+   ) -> Result<(NonNull<c_void>, NonNull<c_void>), crate::Error> {
+      let target = NonNull::new(addr as *mut c_void)
+         .filter(|_| self.is_code(addr))
          .ok_or(crate::Error::Unmapped { addr })?;
-      let (start, body) = arm64::function(self, addr).ok_or_else(|| refuse("no function here"))?;
-      if start != addr {
-         return Err(refuse("not a function start"));
-      }
-      if body.len() * 4 < JUMP_LEN {
-         return Err(refuse("function shorter than the jump"));
-      }
-      let inside = addr..addr + JUMP_LEN;
-      if body.iter().any(|&(_, insn)| {
-         matches!(
-            insn,
-            Insn::B { target }
-               | Insn::BCond { target, .. }
-               | Insn::Cbz { target, .. }
-               | Insn::Tbz { target, .. }
-               if inside.contains(&target)
-         )
-      }) {
-         return Err(refuse("the function branches into its first instructions"));
-      }
-      let mut code = arm64::relocate(displaced, addr)
-         .ok_or_else(|| refuse("a displaced instruction can't be moved"))?;
-      code.extend(arm64::absolute_jump(addr + JUMP_LEN));
-      let trampoline = jit_copy(&code).ok_or_else(|| refuse("no memory for the trampoline"))?;
-      let entry = make_entry(trampoline).ok_or_else(|| refuse("no memory for the detour stub"))?;
-      // SAFETY: forwarded from the caller.
-      unsafe { self.write_code(addr, &arm64::absolute_jump(entry)) }?;
-      Ok(trampoline)
+      let detour =
+         NonNull::new(detour as *mut c_void).ok_or(crate::Error::Unmapped { addr: detour })?;
+      Ok((target, detour))
    }
 }
 
 /// [`crate::arm64::sret_caller`] in executable memory, as a function pointer.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(arm64_desktop)]
 #[must_use]
 pub fn sret_caller(target: usize) -> Option<usize> {
    jit_copy(&crate::arm64::sret_caller(target))
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(arm64_desktop))]
 #[must_use]
 pub const fn sret_caller(_target: usize) -> Option<usize> {
    None
 }
 
 /// [`crate::arm64::sret_callee`] in executable memory, as a function pointer.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(arm64_desktop)]
 #[must_use]
 pub fn sret_callee(detour: usize) -> Option<usize> {
-   jit_copy(&crate::arm64::sret_callee(detour))
+   jit_copy(&crate::arm64::sret_callee(detour, None))
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(arm64_desktop))]
 #[must_use]
 pub const fn sret_callee(_detour: usize) -> Option<usize> {
    None
@@ -1366,7 +1414,7 @@ pub const fn sret_callee(_detour: usize) -> Option<usize> {
 /// `code` in executable `MAP_JIT` memory, bump-allocated out of shared 16 KB
 /// slabs so hooks and sret thunks don't each burn a fresh page.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn jit_copy(code: &[u8]) -> Option<usize> {
+pub(crate) fn jit_copy(code: &[u8]) -> Option<usize> {
    use std::sync::{
       Mutex,
       PoisonError,
@@ -1380,7 +1428,7 @@ fn jit_copy(code: &[u8]) -> Option<usize> {
    }
    static POOL: Mutex<Option<Slab>> = Mutex::new(None);
 
-   let aligned = (code.len() + 7) & !7;
+   let aligned = code.len().next_multiple_of(8);
    let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
    let needs_new = pool
       .as_ref()
@@ -1418,6 +1466,79 @@ fn jit_copy(code: &[u8]) -> Option<usize> {
       std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
       libc::pthread_jit_write_protect_np(1);
       sys_icache_invalidate(dst.cast(), code.len());
+   }
+   Some(dst as usize)
+}
+
+/// Makes `len` bytes of code just written at `addr` visible to instruction
+/// fetch, since arm64 does not keep the instruction cache coherent with stores.
+///
+/// # Safety
+///
+/// `addr..addr + len` is mapped.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+unsafe fn flush_icache(addr: usize, len: usize) {
+   unsafe extern "C" {
+      fn __clear_cache(start: *mut std::ffi::c_char, end: *mut std::ffi::c_char);
+   }
+   // SAFETY: forwarded from the caller.
+   unsafe { __clear_cache(addr as *mut _, (addr + len) as *mut _) };
+}
+
+/// `code` in executable memory, bump-allocated out of shared slabs so hooks
+/// and sret thunks don't each burn a fresh page. Linux has no `MAP_JIT`, so
+/// the slab stays writable and executable.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn jit_copy(code: &[u8]) -> Option<usize> {
+   use std::sync::{
+      Mutex,
+      PoisonError,
+   };
+
+   const SLAB_SIZE: usize = 16 * 1024;
+   struct Slab {
+      base: usize,
+      used: usize,
+      cap:  usize,
+   }
+   static POOL: Mutex<Option<Slab>> = Mutex::new(None);
+
+   let aligned = (code.len() + 7) & !7;
+   let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
+   let needs_new = pool
+      .as_ref()
+      .is_none_or(|slab| slab.used.saturating_add(aligned) > slab.cap);
+   if needs_new {
+      let cap = aligned.max(SLAB_SIZE);
+      // SAFETY: asks for a fresh anonymous mapping that replaces nothing.
+      let page = unsafe {
+         libc::mmap(
+            std::ptr::null_mut(),
+            cap,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+         )
+      };
+      if page == libc::MAP_FAILED {
+         return None;
+      }
+      *pool = Some(Slab {
+         base: page as usize,
+         used: 0,
+         cap,
+      });
+   }
+   let slab = pool.as_mut()?;
+   let dst = (slab.base + slab.used) as *mut u8;
+   slab.used += aligned;
+   drop(pool);
+   // SAFETY: `dst` has `aligned >= code.len()` writable bytes in our slab,
+   // and no thread runs them before this returns their address.
+   unsafe {
+      std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+      flush_icache(dst as usize, code.len());
    }
    Some(dst as usize)
 }
@@ -1498,14 +1619,62 @@ impl Image<'_> {
    }
 
    fn find_in(&self, needle: &[u8], keep: impl Fn(&Segment<'_>) -> bool) -> Vec<usize> {
-      self
-         .segments
-         .iter()
-         .filter(|segment| keep(segment))
-         .flat_map(|segment| {
-            memmem::find_iter(&segment.bytes, needle).map(|offset| segment.addr + offset)
-         })
-         .collect()
+      const PARALLEL_THRESHOLD: usize = 16 << 20;
+      const MAX_WORKER_MATCHES: usize = 256;
+      static PARALLEL: LazyLock<bool> = LazyLock::new(|| {
+         std::thread::available_parallelism().is_ok_and(|threads| threads.get() > 1)
+      });
+      let finder = &memmem::Finder::new(needle);
+      let mut out = Vec::new();
+      for segment in self.segments.iter().filter(|segment| keep(segment)) {
+         let bytes = segment.bytes.as_ref();
+         let base = segment.addr;
+         if bytes.len() < PARALLEL_THRESHOLD || needle.is_empty() || !*PARALLEL {
+            out.extend(finder.find_iter(bytes).map(|offset| base + offset));
+            continue;
+         }
+
+         let split = bytes.len() / 2;
+         let first = out.len();
+         let mut found = [0; MAX_WORKER_MATCHES];
+         let count = std::thread::scope(|scope| {
+            let slots = &mut found;
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+               let mut filled = 0;
+               for offset in finder.find_iter(&bytes[split..]) {
+                  *slots.get_mut(filled)? = offset;
+                  filled += 1;
+               }
+               Some(filled)
+            });
+            out.extend(
+               finder
+                  .find_iter(&bytes[..split + needle.len() - 1])
+                  .map(|offset| base + offset),
+            );
+            worker.ok().and_then(|worker| worker.join().ok()).flatten()
+         });
+
+         // A match crossing the split can shift the right half's non-overlapping
+         // matches. Retry from the last left match's end if needed, or if the
+         // fixed-size worker buffer filled before the scan completed.
+         let next = out[first..]
+            .last()
+            .map_or(split, |last| split.max(last - base + needle.len()));
+         if let Some(right) = count
+            .map(|filled| &found[..filled])
+            .filter(|right| right.first().is_none_or(|&offset| split + offset >= next))
+         {
+            out.extend(right.iter().map(|offset| base + split + offset));
+         } else {
+            out.extend(
+               finder
+                  .find_iter(&bytes[next..])
+                  .map(|offset| base + next + offset),
+            );
+         }
+      }
+      out
    }
 
    #[must_use]
@@ -1537,6 +1706,74 @@ impl Image<'_> {
          .segments
          .iter()
          .any(|segment| segment.executable && segment.contains(addr))
+   }
+
+   /// Every function the unwind table lists, as sorted `[start, end)`. A table
+   /// that stores starts only ends each function at the next start.
+   #[must_use]
+   pub fn functions(&self) -> Vec<(usize, usize)> {
+      let mut found = Vec::new();
+      let starts: Vec<usize> = if let Some(starts) = &self.function_starts {
+         starts.starts(self).to_vec()
+      } else if let Some((image_base, base, len)) = self.pdata {
+         let field = |at: usize| self.read_u32(at).map(|value| value as usize);
+         for index in 0..len / 12 {
+            if let (Some(start), Some(end)) =
+               (field(base + index * 12), field(base + index * 12 + 4))
+            {
+               found.push((image_base + start, image_base + end));
+            }
+         }
+         found.sort_unstable();
+         return found;
+      } else if let Some((base, len)) = self.arm_exidx {
+         (0..len / 8)
+            .filter_map(|index| {
+               let at = base + index * 8;
+               let prel31 = (self.read_u32(at)? << 1).cast_signed() >> 1;
+               at.checked_add_signed(prel31 as isize)
+            })
+            .collect()
+      } else if let Some(hdr) = self.eh_frame_hdr {
+         let word = |at: usize| Some(i32::from_ne_bytes(self.read(at, 4)?.try_into().ok()?));
+         let field = |at: usize| word(at).and_then(|rel| hdr.checked_add_signed(rel as isize));
+         let count = word(hdr + 8).and_then(|count| usize::try_from(count).ok());
+         for index in 0..count.unwrap_or(0) {
+            let (Some(start), Some(fde)) =
+               (field(hdr + 12 + index * 8), field(hdr + 16 + index * 8))
+            else {
+               continue;
+            };
+            if let Some(end) = self
+               .fde_range(fde, start)
+               .and_then(|len| start.checked_add(len))
+            {
+               found.push((start, end));
+            }
+         }
+         found.sort_unstable();
+         return found;
+      } else {
+         return found;
+      };
+      let section_end = |start: usize| {
+         self
+            .segments
+            .iter()
+            .find(|segment| segment.executable && segment.contains(start))
+            .map(|segment| segment.addr + segment.bytes.len())
+      };
+      let mut starts = starts;
+      starts.sort_unstable();
+      starts.dedup();
+      for (index, &start) in starts.iter().enumerate() {
+         let Some(limit) = section_end(start) else {
+            continue;
+         };
+         let end = starts.get(index + 1).copied().unwrap_or(limit).min(limit);
+         found.push((start, end));
+      }
+      found
    }
 
    /// Whether an unwind table starts a function at `addr`. Linkers often put
@@ -1803,6 +2040,39 @@ mod tests {
    }
 
    #[test]
+   fn find_in_matches_serial_for_sparse_boundary_and_dense_results() {
+      const LEN: usize = 16 << 20;
+      const BASE: usize = 0x1000;
+      let needle = b"aaa";
+      for run in [0, 5, 1000] {
+         let mut bytes = vec![0; LEN];
+         bytes[1..4].copy_from_slice(needle);
+         bytes[LEN / 2 - 1..LEN / 2 + run].fill(b'a');
+         bytes[LEN - 3..].copy_from_slice(needle);
+         let expected = memmem::find_iter(&bytes, needle)
+            .map(|offset| BASE + offset)
+            .collect::<Vec<_>>();
+         let image = Image {
+            path:            String::new(),
+            format:          Format::MachO,
+            build_id:        None,
+            segments:        vec![Segment {
+               addr:       BASE,
+               bytes:      Cow::Owned(bytes),
+               executable: false,
+               writable:   false,
+            }],
+            eh_frame_hdr:    None,
+            arm_exidx:       None,
+            pdata:           None,
+            pointer_width:   8,
+            function_starts: None,
+         };
+         assert_eq!(image.find_in(needle, |_| true), expected);
+      }
+   }
+
+   #[test]
    fn function_bounds_read_the_fde_range() {
       let mut bytes = vec![0u8; 0x100];
       let mut put = |at: usize, data: &[u8]| bytes[at..at + data.len()].copy_from_slice(data);
@@ -1823,6 +2093,7 @@ mod tests {
       put(0x4C, &0x80_u32.to_le_bytes());
       let image = Image {
          path:            String::new(),
+         format:          Format::Elf,
          build_id:        None,
          segments:        vec![Segment {
             addr:       0x1000,
@@ -1891,9 +2162,10 @@ mod sret_thunk_tests {
       const extern "C" fn receive(a: u64, b: u64, c: u64, fallback: usize) -> u64 {
          a + b * 10 + c * 100 + (fallback as u64)
       }
+      static SLOT: usize = 0x1234_5678;
       let stub = super::jit_copy(&crate::arm64::pass_x3_stub(
          receive as *const () as usize,
-         0x1234_5678,
+         std::ptr::from_ref(&SLOT).addr(),
       ))
       .expect("jit");
       // SAFETY: the stub preserves `x0..=x2` and supplies `fallback` in `x3`.

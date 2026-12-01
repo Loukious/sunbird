@@ -1,6 +1,3 @@
-// @description Tune outgoing Opus, microphone format and gain in Windows Desktop Phoenix
-// @version 0.2.2
-
 const voice = phoenix.voiceQuality;
 if (voice) {
   const settings = phoenix.settings.define({

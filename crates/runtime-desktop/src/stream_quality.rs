@@ -113,7 +113,7 @@ pub fn install(image: &Image<'static>) {
    // SAFETY: this runs before Discord's threads and the detour uses the
    // predicate's Win64 ABI.
    let trampoline = match unsafe {
-      image.hook_entry(
+      image.hook_verified_entry(
          found.check,
          prologue.pattern,
          prologue.len,
@@ -139,7 +139,7 @@ fn install_video(image: &Image<'static>) -> Result<(), String> {
    // SAFETY: the serializer borrows a DesktopVideoQuality and is hooked at
    // startup.
    let original = unsafe {
-      image.hook_entry(
+      image.hook_verified_entry(
          found.serialize,
          entry.pattern,
          entry.len,
@@ -162,7 +162,7 @@ fn install_sender(image: &Image<'static>) -> Result<(), String> {
    let found = desktop_stream_quality::native_send(image)?;
    let attach = |addr, entry: phoenix_sigs::desktop::Prologue, detour| {
       // SAFETY: both functions are installed before the sender starts.
-      unsafe { image.hook_entry(addr, entry.pattern, entry.len, detour) }
+      unsafe { image.hook_verified_entry(addr, entry.pattern, entry.len, detour) }
          .map_err(|err| err.to_string())
    };
    let configure = attach(
@@ -224,7 +224,7 @@ fn install_keyframe(
    // SAFETY: the sender and its native command handler are both located, and
    // the hook runs at startup.
    let trampoline = unsafe {
-      image.hook_entry(
+      image.hook_verified_entry(
          address,
          entry.pattern,
          entry.len,
@@ -630,7 +630,7 @@ fn install_pacer(image: &Image<'static>) -> Result<(), String> {
    // SAFETY: this runs at startup and the locator verified the prologue and
    // the rate field written by the native update.
    let trampoline = unsafe {
-      image.hook_entry(
+      image.hook_verified_entry(
          found.entry,
          entry.pattern,
          entry.len,

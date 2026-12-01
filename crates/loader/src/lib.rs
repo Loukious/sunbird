@@ -3,10 +3,12 @@
 //! `LD_PRELOAD` on Linux and `DYLD_INSERT_LIBRARIES` on macOS.
 //!
 //! On Unix the constructor runs once the host library is mapped and relocated.
-//! Desktop hooks Discord synchronously, from `DllMain` or the constructor, then
-//! starts on a thread so startup never runs under the OS loader lock. Plugins
-//! come from the bundle stored beside this library (when present) plus
-//! `$PHOENIX_HOME/plugins`.
+//! Desktop hooks Discord synchronously, from an APC queued by `DllMain` or the
+//! constructor, then starts on a thread so startup never runs under the OS
+//! loader lock. Plugins come from the bundle stored beside this library (when
+//! present) plus `$PHOENIX_HOME/plugins`.
+
+#[cfg(target_os = "android")] mod faults;
 
 use std::{
    env,
@@ -48,19 +50,41 @@ pub unsafe extern "system" fn DllMain(
    #[link(name = "kernel32")]
    unsafe extern "system" {
       fn DisableThreadLibraryCalls(module: *mut std::ffi::c_void) -> i32;
+      fn GetCurrentThread() -> *mut std::ffi::c_void;
+      fn QueueUserAPC(
+         function: unsafe extern "system" fn(usize),
+         thread: *mut std::ffi::c_void,
+         data: usize,
+      ) -> u32;
+   }
+
+   // Indexing joins threads, which block on the loader lock DllMain holds
+   // until it returns. The injector loads this library from an APC on
+   // Discord's suspended main thread, so an APC queued here runs right after
+   // LoadLibraryW returns, still before Discord's entry point.
+   unsafe extern "system" fn hook(_: usize) {
+      desktop();
    }
 
    if reason == DLL_PROCESS_ATTACH {
       // SAFETY: `module` is the HINSTANCE handed to DllMain.
       unsafe { DisableThreadLibraryCalls(module) };
-      desktop();
+      // SAFETY: `hook` lives as long as the process (this library is never
+      // unloaded), and the pseudo handle names the calling thread.
+      if unsafe { QueueUserAPC(hook, GetCurrentThread(), 0) } == 0 {
+         logging();
+         log::error!(
+            "phoenix could not queue its hooks: {}",
+            std::io::Error::last_os_error()
+         );
+      }
    }
    1
 }
 
 #[cfg(unix)]
 extern "C" fn init() {
-   #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+   #[cfg(target_os = "linux")]
    if linux::claim() {
       desktop();
    }
@@ -73,11 +97,7 @@ extern "C" fn init() {
       logging();
       ios::start_with_phoenix();
    }
-   #[cfg(not(any(
-      target_os = "ios",
-      target_os = "macos",
-      all(target_os = "linux", target_arch = "x86_64")
-   )))]
+   #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "linux")))]
    {
       logging();
       run();
@@ -87,15 +107,12 @@ extern "C" fn init() {
 /// Hooks Discord before its own code runs, since Desktop Phoenix settles on
 /// the access gate and reads its HTTP vtables in its first frames, then starts
 /// phoenix on a thread.
-#[cfg(any(
-   windows,
-   target_os = "macos",
-   all(target_os = "linux", target_arch = "x86_64")
-))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn desktop() {
    logging();
    if env::var_os("SUNBIRD_GATE_ONLY").is_some() {
-      match panic::catch_unwind(AssertUnwindSafe(phoenix_runtime_desktop::open_gate_only)) {
+      let gate_only = || phoenix_runtime_desktop::open_gate_only(&home());
+      match panic::catch_unwind(AssertUnwindSafe(gate_only)) {
          Ok(Ok(())) => log::info!("SUNBIRD_GATE_ONLY: only the access gate is open"),
          Ok(Err(err)) => log::error!("phoenix could not open the access gate: {err}"),
          Err(_) => log::error!("phoenix panicked while opening the access gate"),
@@ -103,11 +120,9 @@ fn desktop() {
       return;
    }
    let started = std::time::Instant::now();
-   #[cfg(windows)]
-   let prepare = || phoenix_runtime_desktop::prepare(&home());
-   #[cfg(not(windows))]
-   let prepare = phoenix_runtime_desktop::prepare;
-   match panic::catch_unwind(AssertUnwindSafe(prepare)) {
+   match panic::catch_unwind(AssertUnwindSafe(|| {
+      phoenix_runtime_desktop::prepare(&home())
+   })) {
       Ok(Ok(())) => {},
       Ok(Err(err)) => log::error!("phoenix could not hook Discord: {err}"),
       Err(_) => log::error!("phoenix panicked while hooking Discord"),
@@ -142,11 +157,7 @@ fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    phoenix_runtime_mobile::start(home, bundled)
 }
 
-#[cfg(any(
-   windows,
-   target_os = "macos",
-   all(target_os = "linux", target_arch = "x86_64")
-))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    phoenix_runtime_desktop::start(home, bundled)
 }
@@ -156,7 +167,7 @@ fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    target_os = "ios",
    target_os = "macos",
    windows,
-   all(target_os = "linux", target_arch = "x86_64")
+   target_os = "linux"
 )))]
 fn start(_home: PathBuf, _bundled: Vec<Plugin>) -> Result<Started, Error> {
    Err(Error::NoTarget)
@@ -277,9 +288,19 @@ mod unix {
       path::Path,
    };
 
+   use base64::{
+      Engine,
+      prelude::BASE64_STANDARD,
+   };
    use misstep::ResultExt;
-   use phoenix_runtime::Plugin;
-   use phoenix_sigs::PLUGIN_BUNDLE;
+   use phoenix_runtime::{
+      Code,
+      Plugin,
+   };
+   use phoenix_sigs::{
+      PLUGIN_BUNDLE,
+      WASM_SUFFIX,
+   };
    use zip::{
       ZipArchive,
       result::ZipError,
@@ -332,15 +353,30 @@ mod unix {
             Err(err) => return Err(err.into()),
          }
       };
-      let plugins: BTreeMap<String, String> = serde_json::from_slice(&bytes)?;
-      Ok(plugins
+      let plugins = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)?;
+      plugins
          .into_iter()
-         .map(|(name, source)| Plugin { name, source })
-         .collect())
+         .map(|(key, text)| {
+            Ok(match key.strip_suffix(WASM_SUFFIX) {
+               Some(name) => {
+                  Plugin {
+                     name: name.to_owned(),
+                     code: Code::Wasm(BASE64_STANDARD.decode(text).context(key)?),
+                  }
+               },
+               None => {
+                  Plugin {
+                     name: key,
+                     code: Code::Js(text),
+                  }
+               },
+            })
+         })
+         .collect()
    }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 mod linux {
    use std::{
       env,
@@ -550,6 +586,10 @@ fn logging() {
    if log::set_logger(Box::leak(Box::new(logger))).is_ok() {
       log::set_max_level(log::LevelFilter::Info);
    }
+   // The default hook writes to stderr, which Android discards, so a worker
+   // thread would die with no trace.
+   std::panic::set_hook(Box::new(|info| log::error!("{info}")));
+   faults::install();
 }
 
 #[cfg(not(any(target_os = "android", target_vendor = "apple")))]

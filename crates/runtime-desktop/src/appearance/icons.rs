@@ -62,7 +62,7 @@ pub fn install(image: &Image<'static>) -> Result<(), String> {
    let prologue = desktop_appearance::SELECT_ICON_PROLOGUE;
    // SAFETY: the locators check the ABI and the loader runs before Discord.
    let select = unsafe {
-      image.hook_entry(
+      image.hook_verified_entry(
          found.select,
          prologue.pattern,
          prologue.len,
@@ -83,7 +83,7 @@ pub fn install(image: &Image<'static>) -> Result<(), String> {
    let _ = PICK.set(unsafe { std::mem::transmute::<usize, PickIcon>(pick) });
    let prologue = desktop_appearance::ICON_SETTINGS_PROLOGUE;
    let settings = unsafe {
-      image.hook_entry(
+      image.hook_verified_entry(
          found.settings,
          prologue.pattern,
          prologue.len,

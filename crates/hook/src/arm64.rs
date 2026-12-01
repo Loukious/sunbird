@@ -17,6 +17,11 @@ pub enum Insn {
       rd:   Reg,
       page: usize,
    },
+   /// `adr rd, target`, which ELF linkers relax an in-reach `adrp; add` to.
+   Adr {
+      rd:     Reg,
+      target: usize,
+   },
    /// `add rd, rn, #imm` (`mov rd, sp` included).
    AddImm {
       rd:  Reg,
@@ -27,6 +32,12 @@ pub enum Insn {
    CmpImm {
       rn:   Reg,
       imm:  usize,
+      wide: bool,
+   },
+   /// `cmp rn, rm`, `subs xzr/wzr, rn, rm` with no shift.
+   CmpReg {
+      rn:   Reg,
+      rm:   Reg,
       wide: bool,
    },
    /// `ldr`/`ldrb`/`ldrh` with an unsigned scaled offset: `size` bytes at
@@ -49,6 +60,13 @@ pub enum Insn {
       rd:   Reg,
       imm:  u64,
       wide: bool,
+   },
+   /// `movk rd, #imm, lsl #shift`, which keeps `rd`'s other bits.
+   MovK {
+      rd:    Reg,
+      imm:   u16,
+      shift: u8,
+      wide:  bool,
    },
    /// `movn rd, #imm` (the value is `!imm`).
    MovN {
@@ -97,6 +115,13 @@ pub enum Insn {
       imm:  isize,
       load: bool,
    },
+   /// `ldadd rs, rt, [rn]` of `size` bytes, in any memory ordering.
+   LdAdd {
+      rs:   Reg,
+      rt:   Reg,
+      rn:   Reg,
+      size: usize,
+   },
    Ret,
    Br {
       rn: Reg,
@@ -141,6 +166,14 @@ pub fn decode(word: u32, pc: usize) -> Insn {
       _ if word == 0xD65F_03C0 => Insn::Ret,
       _ if word & 0xFFFF_FC1F == 0xD61F_0000 => Insn::Br { rn },
       _ if word & 0xFFFF_FC1F == 0xD63F_0000 => Insn::Blr { rn },
+      _ if word & 0x3F20_FC00 == 0x3820_0000 => {
+         Insn::LdAdd {
+            rs: ((word >> 16) & 0x1F) as Reg,
+            rt: rd,
+            rn,
+            size: 1 << (word >> 30),
+         }
+      },
       _ if word & 0x9F00_0000 == 0x9000_0000 => {
          let immlo = (word >> 29) & 3;
          let immhi = (word >> 5) & 0x7_FFFF;
@@ -148,6 +181,14 @@ pub fn decode(word: u32, pc: usize) -> Insn {
          Insn::Adrp {
             rd,
             page: (pc & !0xFFF).wrapping_add_signed(imm),
+         }
+      },
+      _ if word & 0x9F00_0000 == 0x1000_0000 => {
+         let immlo = (word >> 29) & 3;
+         let immhi = (word >> 5) & 0x7_FFFF;
+         Insn::Adr {
+            rd,
+            target: pc.wrapping_add_signed(sign_extend((immhi << 2) | immlo, 21)),
          }
       },
       // add (immediate), 32 or 64 bit, flags not set.
@@ -167,6 +208,14 @@ pub fn decode(word: u32, pc: usize) -> Insn {
          Insn::CmpImm {
             rn,
             imm: imm << (12 * shift),
+            wide,
+         }
+      },
+      // subs (shifted register, unshifted) to the zero register: cmp.
+      _ if word & 0x7FE0_FC00 == 0x6B00_0000 && rd == 31 => {
+         Insn::CmpReg {
+            rn,
+            rm: ((word >> 16) & 0x1F) as Reg,
             wide,
          }
       },
@@ -209,6 +258,14 @@ pub fn decode(word: u32, pc: usize) -> Insn {
          Insn::MovZ {
             rd,
             imm: u64::from((word >> 5) & 0xFFFF) << (16 * hw),
+            wide,
+         }
+      },
+      _ if word & 0x7F80_0000 == 0x7280_0000 => {
+         Insn::MovK {
+            rd,
+            imm: ((word >> 5) & 0xFFFF) as u16,
+            shift: (16 * ((word >> 21) & 3)) as u8,
             wide,
          }
       },
@@ -307,6 +364,10 @@ pub fn disasm(code: &[u8], pc: usize, count: usize) -> Vec<(usize, String)> {
       .collect()
 }
 
+#[expect(
+   clippy::too_many_lines,
+   reason = "one arm per decoded instruction form"
+)]
 fn format_insn(word: u32, pc: usize) -> String {
    let x = |r: Reg, wide: bool| {
       match (r, wide) {
@@ -343,23 +404,26 @@ fn format_insn(word: u32, pc: usize) -> String {
          _ => "nv",
       }
    };
+   let width = |size: usize| match size {
+      1 => ("b", false),
+      2 => ("h", false),
+      4 => ("", false),
+      _ => ("", true),
+   };
    match decode(word, pc) {
       Insn::Adrp { rd, page } => format!("adrp {}, {page:#x}", x(rd, true)),
+      Insn::Adr { rd, target } => format!("adr {}, {target:#x}", x(rd, true)),
       Insn::AddImm { rd, rn, imm } => format!("add {}, {}, #{imm:#x}", sp(rd), sp(rn)),
       Insn::CmpImm { rn, imm, wide } => format!("cmp {}, #{imm:#x}", x(rn, wide)),
+      Insn::CmpReg { rn, rm, wide } => format!("cmp {}, {}", x(rn, wide), x(rm, wide)),
       Insn::Load {
          rt,
          rn,
          offset,
          size,
       } => {
-         let (op, wide) = match size {
-            1 => ("ldrb", false),
-            2 => ("ldrh", false),
-            4 => ("ldr", false),
-            _ => ("ldr", true),
-         };
-         format!("{op} {}, [{}, #{offset:#x}]", x(rt, wide), sp(rn))
+         let (suffix, wide) = width(size);
+         format!("ldr{suffix} {}, [{}, #{offset:#x}]", x(rt, wide), sp(rn))
       },
       Insn::Store {
          rt,
@@ -367,15 +431,20 @@ fn format_insn(word: u32, pc: usize) -> String {
          offset,
          size,
       } => {
-         let (op, wide) = match size {
-            1 => ("strb", false),
-            2 => ("strh", false),
-            4 => ("str", false),
-            _ => ("str", true),
-         };
-         format!("{op} {}, [{}, #{offset:#x}]", x(rt, wide), sp(rn))
+         let (suffix, wide) = width(size);
+         format!("str{suffix} {}, [{}, #{offset:#x}]", x(rt, wide), sp(rn))
+      },
+      Insn::LdAdd { rs, rt, rn, size } => {
+         let (suffix, wide) = width(size);
+         format!("ldadd{suffix} {}, {}, [{}]", x(rs, wide), x(rt, wide), sp(rn))
       },
       Insn::MovZ { rd, imm, wide } => format!("mov {}, #{imm:#x}", x(rd, wide)),
+      Insn::MovK {
+         rd,
+         imm,
+         shift,
+         wide,
+      } => format!("movk {}, #{imm:#x}, lsl #{shift}", x(rd, wide)),
       Insn::MovN { rd, imm, wide } => format!("movn {}, #{imm:#x}", x(rd, wide)),
       Insn::MovReg { rd, rm, wide } => format!("mov {}, {}", x(rd, wide), x(rm, wide)),
       Insn::Cset { rd, cond } => format!("cset {}, {}", x(rd, false), cond_name(cond)),
@@ -512,6 +581,7 @@ fn scan_chunk_refs(
    words: &[[u8; 4]],
    from: usize,
    to: usize,
+   veneer: &(dyn Fn(usize) -> Option<usize> + Sync),
    mut on_ref: impl FnMut(usize, usize),
 ) {
    // The last `adrp` each register got, by its instruction index.
@@ -532,18 +602,39 @@ fn scan_chunk_refs(
          },
          Insn::AddImm { rn, imm, .. } => paired(rn, imm),
          Insn::Load { rn, offset, .. } | Insn::Store { rn, offset, .. } => paired(rn, offset),
-         Insn::Bl { target } | Insn::B { target } => Some(target),
+         Insn::Adr { target, .. } | Insn::Bl { target } | Insn::B { target } => Some(target),
          _ => None,
       };
       if index >= from
          && let Some(target) = target
       {
          on_ref(pc, target);
+         if matches!(decode(word, pc), Insn::Bl { .. } | Insn::B { .. })
+            && let Some(behind) = veneer(target)
+         {
+            on_ref(pc, behind);
+         }
       }
    }
 }
 
+/// Where the linker veneer at `target` jumps, on ELF builds past the 128 MB
+/// `bl` reach that put a lone `b` in front of far callees. A branch to the
+/// veneer then also counts as one to its target. Mach-O builds have none.
+fn veneer_target(image: &Image<'_>, target: usize) -> Option<usize> {
+   if image.function_starts.is_some() {
+      return None;
+   }
+   let word = u32::from_le_bytes(image.read(target, 4)?.try_into().ok()?);
+   match decode(word, target) {
+      Insn::B { target: behind } if behind != target => Some(behind),
+      _ => None,
+   }
+}
+
 fn build_ref_index(image: &Image<'_>, base: usize, max_end: usize) -> Option<Vec<u64>> {
+   let veneer = |target: usize| veneer_target(image, target);
+   let veneer: &(dyn Fn(usize) -> Option<usize> + Sync) = &veneer;
    let mut all = Vec::new();
    for segment in image.segments.iter().filter(|segment| segment.executable) {
       let words = segment.bytes.as_chunks::<4>().0;
@@ -559,7 +650,7 @@ fn build_ref_index(image: &Image<'_>, base: usize, max_end: usize) -> Option<Vec
                   let start = chunk * CHUNK_WORDS;
                   let end = (start + CHUNK_WORDS).min(words.len());
                   let mut found = Vec::new();
-                  scan_chunk_refs(segment.addr, words, start, end, |pc, target| {
+                  scan_chunk_refs(segment.addr, words, start, end, veneer, |pc, target| {
                      if target >= base
                         && target < max_end
                         && pc >= base
@@ -607,6 +698,8 @@ pub fn code_refs(image: &Image<'_>, targets: &[Range<usize>]) -> Vec<(usize, usi
          .is_some_and(|range| range.contains(target))
    };
    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+   let veneer = |target: usize| veneer_target(image, target);
+   let veneer: &(dyn Fn(usize) -> Option<usize> + Sync) = &veneer;
    let mut found = Vec::new();
    for segment in image.segments.iter().filter(|segment| segment.executable) {
       let words = segment.bytes.as_chunks::<4>().0;
@@ -618,7 +711,7 @@ pub fn code_refs(image: &Image<'_>, targets: &[Range<usize>]) -> Vec<(usize, usi
                scope.spawn(move || {
                   let to = (from + chunk).min(words.len());
                   let mut part = Vec::new();
-                  scan_chunk_refs(segment.addr, words, from, to, |pc, target| {
+                  scan_chunk_refs(segment.addr, words, from, to, veneer, |pc, target| {
                      if wanted(&target) {
                         part.push((pc, target));
                      }
@@ -649,73 +742,19 @@ pub fn absolute_jump(to: usize) -> [u8; JUMP_LEN] {
    jump
 }
 
-/// `ldr x3, #16; ldr x16, #20; br x16; nop; .quad fallback; .quad detour`:
-/// jumps to `detour` with `fallback` in `x3`, preserving `x0..=x2`.
+/// `ldr x3, #16; ldr x3, [x3]; ldr x16, #16; br x16; .quad slot; .quad
+/// detour`: jumps to `detour` with the word at `slot` in `x3`, preserving
+/// `x0..=x2`.
 #[must_use]
-pub fn pass_x3_stub(detour: usize, fallback: usize) -> [u8; 32] {
+pub fn pass_x3_stub(detour: usize, slot: usize) -> [u8; 32] {
    let mut stub = [0; 32];
    stub[..4].copy_from_slice(&0x5800_0083u32.to_le_bytes());
-   stub[4..8].copy_from_slice(&0x5800_00B0u32.to_le_bytes());
-   stub[8..12].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
-   stub[12..16].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
-   stub[16..24].copy_from_slice(&(fallback as u64).to_le_bytes());
+   stub[4..8].copy_from_slice(&0xF940_0063u32.to_le_bytes());
+   stub[8..12].copy_from_slice(&0x5800_0090u32.to_le_bytes());
+   stub[12..16].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
+   stub[16..24].copy_from_slice(&(slot as u64).to_le_bytes());
    stub[24..32].copy_from_slice(&(detour as u64).to_le_bytes());
    stub
-}
-
-/// `code`, the instructions displaced from `from`, rewritten to run anywhere:
-/// PC-relative ones load or branch to their absolute target through `x16`
-/// instead. `None` when one can't be moved, like a literal load.
-#[must_use]
-pub fn relocate(code: &[u8], from: usize) -> Option<Vec<u8>> {
-   const LDR_X16_8: u32 = 0x5800_0050;
-   const BR_X16: u32 = 0xD61F_0200;
-   const SKIP_LITERAL: u32 = 0x1400_0003;
-
-   let mut out = Vec::new();
-   let mut words = |words: &[u32]| words.iter().for_each(|word| out.extend(word.to_le_bytes()));
-   for (at, &raw) in code.as_chunks::<4>().0.iter().enumerate() {
-      let pc = from + at * 4;
-      let word = u32::from_le_bytes(raw);
-      let quad = |value: usize| {
-         let bytes = (value as u64).to_le_bytes();
-         [
-            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-         ]
-      };
-      // Conditional branches keep their condition and land on a local veneer
-      // two words on: `cond +8; b past; ldr x16, #8; br x16; .quad target`.
-      let veneer = |word: u32, target: usize| {
-         let [low, high] = quad(target);
-         [word, 0x1400_0005, LDR_X16_8, BR_X16, low, high]
-      };
-      match decode(word, pc) {
-         Insn::Adrp { rd, page: target } => {
-            let [low, high] = quad(target);
-            words(&[0x5800_0040 | u32::from(rd), SKIP_LITERAL, low, high]);
-         },
-         Insn::B { target } => {
-            let [low, high] = quad(target);
-            words(&[LDR_X16_8, BR_X16, low, high]);
-         },
-         Insn::Bl { target } => {
-            // `ldr x16, #12; blr x16; b past; .quad target`.
-            let [low, high] = quad(target);
-            words(&[0x5800_0070, 0xD63F_0200, SKIP_LITERAL, low, high]);
-         },
-         Insn::BCond { target, .. } | Insn::Cbz { target, .. } => {
-            words(&veneer((word & 0xFF00_001F) | (2 << 5), target));
-         },
-         Insn::Tbz { target, .. } => words(&veneer((word & 0xFFF8_001F) | (2 << 5), target)),
-         // `adr` and literal loads.
-         _ if word & 0x9F00_0000 == 0x1000_0000 || word & 0x3B00_0000 == 0x1800_0000 => {
-            return None;
-         },
-         _ => words(&[word]),
-      }
-   }
-   Some(out)
 }
 
 /// `mov xd, xm`.
@@ -757,14 +796,16 @@ pub fn sret_caller(target: usize) -> Vec<u8> {
 ///
 /// The return slot moves from `x8` to the first argument and the arguments
 /// after it, as [`sret_caller`] passes them. The arm64 caller ignores `x0` on
-/// return.
+/// return. With `return_arg`, the caller's return address also arrives in
+/// that argument register, past the function's own arguments.
 #[must_use]
-pub fn sret_callee(detour: usize) -> Vec<u8> {
+pub fn sret_callee(detour: usize, return_arg: Option<u32>) -> Vec<u8> {
    let mut words = (1..8)
       .rev()
       .map(|reg| mov(reg, reg - 1))
       .collect::<Vec<u32>>();
    words.push(mov(0, 8));
+   words.extend(return_arg.map(|arg| mov(arg, 30)));
    let mut code = words
       .iter()
       .flat_map(|word| word.to_le_bytes())
@@ -773,35 +814,120 @@ pub fn sret_callee(detour: usize) -> Vec<u8> {
    code
 }
 
+/// The argument registers an [`observe_stub`] saves for its observer, as they
+/// were on entry.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[repr(C)]
+pub struct Regs {
+   /// `x0` to `x8`, `x8` holding the return slot of a large return.
+   pub x:   [u64; 9],
+   /// `x30`, the caller's return address.
+   pub ret: u64,
+   pub v:   [u128; 8],
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Regs {
+   /// The first four integer arguments, `x0` to `x3`.
+   #[must_use]
+   pub const fn args(&self) -> [u64; 4] {
+      [self.x[0], self.x[1], self.x[2], self.x[3]]
+   }
+}
+
+/// Called on every entry of an observed function, on the caller's thread,
+/// with the context passed to [`observe`]. It must not unwind.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub type Observer = extern "C" fn(ctx: usize, regs: &Regs);
+
+/// Code that saves `x0` to `x8`, `x30` and `q0` to `q7` as a `Regs`, calls
+/// `observer(ctx, &regs)`, restores them and jumps to the word at `slot`.
+#[must_use]
+pub fn observe_stub(observer: usize, ctx: usize, slot: usize) -> Vec<u8> {
+   const FRAME: u32 = 0xD0;
+   const NOP: u32 = 0xD503_201F;
+   let pair = |base: u32, scale: u32, first: u32, second: u32, at: u32| {
+      base | ((at / scale) & 0x7F) << 15 | second << 10 | 31 << 5 | first
+   };
+   let pairs = |gpr: u32, simd: u32| {
+      let gprs = [(0, 1), (2, 3), (4, 5), (6, 7), (8, 30)]
+         .into_iter()
+         .zip((0..).step_by(16))
+         .map(move |((first, second), at)| pair(gpr, 8, first, second, at));
+      let simds = [(0, 1), (2, 3), (4, 5), (6, 7)]
+         .into_iter()
+         .zip((80..).step_by(32))
+         .map(move |((first, second), at)| pair(simd, 16, first, second, at));
+      gprs.chain(simds).collect::<Vec<u32>>()
+   };
+   let literal = |at: usize, pool: usize, index: usize, reg: u32| {
+      let words = u32::try_from(pool + index * 2 - at).unwrap_or(0);
+      0x5800_0000 | words << 5 | reg
+   };
+   let mut words = vec![0xD100_03FF | FRAME << 10];
+   words.extend(pairs(0xA900_0000, 0xAD00_0000));
+   let calls_at = words.len();
+   words.extend([0, 0x9100_03E1, 0, 0xD63F_0200]);
+   words.extend(pairs(0xA940_0000, 0xAD40_0000));
+   words.push(0x9100_03FF | FRAME << 10);
+   let jumps_at = words.len();
+   words.extend([0, 0xF940_0210, 0xD61F_0200]);
+   if words.len() % 2 == 1 {
+      words.push(NOP);
+   }
+   let pool = words.len();
+   words[calls_at] = literal(calls_at, pool, 0, 0);
+   words[calls_at + 2] = literal(calls_at + 2, pool, 1, 16);
+   words[jumps_at] = literal(jumps_at, pool, 2, 16);
+   let mut code = words
+      .iter()
+      .flat_map(|word| word.to_le_bytes())
+      .collect::<Vec<u8>>();
+   for word in [ctx, observer, slot] {
+      code.extend((word as u64).to_le_bytes());
+   }
+   code
+}
+
+/// Makes every call to the function at `addr` run `observer(ctx, regs)` first,
+/// then the function unchanged, through a sunhook entry hook.
+///
+/// # Safety
+///
+/// `addr` starts a function.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub unsafe fn observe(
+   image: &Image<'static>,
+   addr: usize,
+   observer: Observer,
+   ctx: usize,
+) -> Result<crate::Observed, crate::Error> {
+   use std::sync::atomic::AtomicPtr;
+
+   let slot = Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut())));
+   let stub = crate::image::jit_copy(&observe_stub(
+      observer as usize,
+      ctx,
+      std::ptr::from_ref(slot).addr(),
+   ))
+   .ok_or_else(|| {
+      crate::Error::Attach {
+         backend: "observe",
+         target:  addr,
+         message: "no memory for the stub".to_owned(),
+      }
+   })?;
+   let (target, stub) = image.hook_targets(addr, stub)?;
+   // SAFETY: forwarded from the caller, the stub keeps the function's
+   // arguments, and sunhook fills `slot` before the jump to the stub is
+   // written.
+   let hook = unsafe { crate::Inline::attach_into(target, stub, slot) }?;
+   Ok(crate::Observed { addr, hook })
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
-
-   #[test]
-   fn relocates_branches_to_their_absolute_targets() {
-      // bl +0x100 at 0x1000, then a plain `mov x29, sp`.
-      let code = [0x9400_0040u32, 0x9100_03FD]
-         .iter()
-         .flat_map(|word| word.to_le_bytes())
-         .collect::<Vec<u8>>();
-      let moved = relocate(&code, 0x1000).expect("movable");
-      let words = moved
-         .as_chunks::<4>()
-         .0
-         .iter()
-         .map(|&word| u32::from_le_bytes(word))
-         .collect::<Vec<u32>>();
-      assert_eq!(words, [
-         0x5800_0070,
-         0xD63F_0200,
-         0x1400_0003,
-         0x1100,
-         0,
-         0x9100_03FD
-      ]);
-      // `adr x0, #0` has no absolute form here.
-      assert_eq!(relocate(&0x1000_0000u32.to_le_bytes(), 0), None);
-   }
 
    #[test]
    fn sret_thunks_reach_their_targets() {
@@ -814,7 +940,7 @@ mod tests {
          .expect("loads its target");
       assert_eq!(caller.len() % 8, 0);
       assert_eq!(&caller[ldr * 4 + 24..], 0x1234_5678_9ABCu64.to_le_bytes());
-      let entry = sret_callee(0x42);
+      let entry = sret_callee(0x42, None);
       assert_eq!(&entry[entry.len() - 8..], 0x42u64.to_le_bytes());
       assert_eq!(
          u32::from_le_bytes(entry[28..32].try_into().unwrap()),

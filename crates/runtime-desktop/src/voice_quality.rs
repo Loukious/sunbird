@@ -124,7 +124,7 @@ pub fn install(image: &Image<'static>) {
    let hook = |entry, prologue: phoenix_sigs::desktop::Prologue, detour| {
       // SAFETY: install runs before Discord starts. Each target's locator
       // checks its entry and each detour forwards the native Win64 arguments.
-      unsafe { image.hook_entry(entry, prologue.pattern, prologue.len, detour) }
+      unsafe { image.hook_verified_entry(entry, prologue.pattern, prologue.len, detour) }
          .map_err(|err| err.to_string())
    };
    if let Err(err) = install_bitrate(image) {
@@ -217,7 +217,7 @@ fn install_high_pass(image: &Image<'static>) -> Result<(), String> {
          ),
       ] {
          let original = image
-            .hook_entry(address, entry.pattern, entry.len, detour)
+            .hook_verified_entry(address, entry.pattern, entry.len, detour)
             .map_err(|err| err.to_string())?;
          let _ = slot.set(std::mem::transmute::<usize, ProcessFilter>(original));
       }
@@ -352,7 +352,7 @@ fn install_bitrate(image: &Image<'static>) -> Result<(), String> {
    unsafe {
       let entry = sigs::BITRATE_ENTRY;
       let trampoline = image
-         .hook_entry(
+         .hook_verified_entry(
             found.entry,
             entry.pattern,
             entry.len,
@@ -362,7 +362,7 @@ fn install_bitrate(image: &Image<'static>) -> Result<(), String> {
       let _ = BITRATE.set(std::mem::transmute::<usize, SetBitrate>(trampoline));
       let entry = sigs::OPUS_INIT_ENTRY;
       let trampoline = image
-         .hook_entry(
+         .hook_verified_entry(
             found.opus_init,
             entry.pattern,
             entry.len,

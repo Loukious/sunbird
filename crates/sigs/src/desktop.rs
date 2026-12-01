@@ -35,7 +35,6 @@ use phoenix_hook::{
 
 use crate::{
    Found,
-   StaffField,
    one,
 };
 
@@ -85,7 +84,7 @@ pub fn windows_restart_script(image: &Image<'_>) -> Found<usize> {
 
 /// A function entry [`Image::hook_entry`] can displace: whole instructions
 /// with no RIP-relative operand, at least 14 bytes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Prologue {
    pub pattern: Pattern,
    pub len:     usize,
@@ -100,7 +99,7 @@ impl Prologue {
    }
 }
 
-/// The prologues of the functions the runtime hooks.
+/// The prologues locators tell functions apart by.
 #[derive(Clone, Copy)]
 pub struct Prologues {
    /// `MessageRow::render`, `build_message_body` and `MessageContextMenu`.
@@ -108,12 +107,8 @@ pub struct Prologues {
    /// `host::section`, `Workspace::render_overlays`, `Store::delete_message`
    /// and `ReqwestTransport::send`.
    pub frame:       Prologue,
-   pub media_fetch: Prologue,
    /// The asset loader, [`asset_load`].
    pub asset_load:  Prologue,
-   /// `getEmojiUnavailableReason`, a leaf: its first four instructions on
-   /// Win64, five on System V, up to the `jne`.
-   pub emoji_check: Prologue,
 }
 
 impl Prologues {
@@ -136,17 +131,9 @@ impl Prologues {
                   pattern: FRAME_PROLOGUE,
                   len:     FRAME_PROLOGUE_LEN,
                },
-               media_fetch: Prologue {
-                  pattern: MEDIA_FETCH_PROLOGUE,
-                  len:     MEDIA_FETCH_PROLOGUE_LEN,
-               },
                asset_load:  Prologue {
                   pattern: MEDIA_FETCH_PROLOGUE,
                   len:     MEDIA_FETCH_PROLOGUE_LEN,
-               },
-               emoji_check: Prologue {
-                  pattern: Pattern::new("44 0F B6 ?? ?? B0 03 45 89 ?? 41 83 ?? 02"),
-                  len:     14,
                },
             }
          },
@@ -154,14 +141,9 @@ impl Prologues {
             Self {
                row:         SYSV_FRAME,
                frame:       SYSV_FRAME,
-               media_fetch: SYSV_FRAME,
                // Four pushes and `sub rsp, imm32`.
                asset_load:  Prologue {
                   pattern: Pattern::new("41 57 41 56 41 54 53 48 81 EC ?? ?? ?? ??"),
-                  len:     14,
-               },
-               emoji_check: Prologue {
-                  pattern: Pattern::new("0F B6 ?? ?? B0 03 89 ?? 83 ?? 02 83 ?? 0E"),
                   len:     14,
                },
             }
@@ -208,15 +190,6 @@ fn test_self(register: Register) -> [Vec<u8>; 2] {
       1 => [vec![0x45, 0x84, modrm], vec![0x45, 0x85, modrm]],
       _ if number >= 4 => [vec![0x40, 0x84, modrm], vec![0x85, modrm]],
       _ => [vec![0x84, modrm], vec![0x85, modrm]],
-   }
-}
-
-/// `cmp r8, imm8` on a register's low byte.
-fn cmp_byte(register: Register, value: u8) -> Vec<u8> {
-   match reg(register) {
-      (number, 1) => vec![0x41, 0x80, 0xF8 | number, value],
-      (number, _) if number >= 4 => vec![0x40, 0x80, 0xF8 | number, value],
-      (number, _) => vec![0x80, 0xF8 | number, value],
    }
 }
 
@@ -314,12 +287,17 @@ fn literal(image: &Image<'_>, text: &[u8]) -> Vec<usize> {
 pub mod layout {
    /// Bytes reserved for a `gpui::Div`, which is moved by value everywhere.
    pub const DIV_CAP: usize = 0x100;
+   /// Bytes reserved for a `mana_gpui::components::motion::effects::ScaleFade`.
+   pub const SCALE_FADE_CAP: usize = 0x200;
    /// Bytes reserved for each other Mana struct (`Switch`, `Button`, `Modal`,
    /// `TextInput`, `TextArea`, `MenuItem`).
    pub const SCRATCH_CAP: usize = 0x800;
    /// Bytes reserved for a `gpui::Svg`: its `Interactivity`, paths and
    /// transformation.
    pub const SVG_CAP: usize = 0x800;
+   /// Bytes reserved for a `gpui::Img`: its `Interactivity`, source and
+   /// image style.
+   pub const IMG_CAP: usize = 0x800;
    /// `gpui::AnyElement`, a boxed element and its vtable.
    pub const ANY_ELEMENT: usize = 0x20;
    /// `gpui::Entity<T>`: id, `Weak` and `TypeId`.
@@ -786,393 +764,37 @@ pub(crate) fn callees(image: &Image<'_>, start: usize, end: usize) -> Vec<usize>
    out
 }
 
-/// The function `ClientAccessGate` reads through, which the runtime makes
-/// answer "no gate". Its one small caller is `signed_in && access(..) != 2`.
-pub fn access_gate(image: &Image<'_>) -> Found<usize> {
-   // The `call`'s offset in each: SysV aligns the stack with `push rax` first.
-   let (caller, call) = match Abi::of(image) {
-      Abi::Win64 => {
-         (
-            Pattern::new("83 79 ?? 03 75 0C E8 ?? ?? ?? ?? 3C 02 0F 95 C0 EB 02 31 C0"),
-            6,
-         )
-      },
-      Abi::SysV => {
-         (
-            Pattern::new("83 7F ?? 03 75 ?? 50 E8 ?? ?? ?? ?? 3C 02 0F 95 C0 48 83 C4 08 C3"),
-            7,
-         )
-      },
-   };
-   let caller = one("access gate caller", &image.scan(caller))?;
-   let access = rel32_target(image, caller + call + 1).ok_or("access gate call does not decode")?;
-   if image.is_code(access) {
-      Ok(access)
-   } else {
-      Err(format!(
-         "access gate call at {:#x} leaves the code",
-         caller + call
-      ))
-   }
-}
-
-/// Phoenix's `getEmojiUnavailableReason`, `u8 f(&Emoji, &EmojiContext)`,
-/// where 0xFF is usable and 2 premium locked.
-#[derive(Clone, Copy, Debug)]
-pub struct EmojiCheck {
-   pub func:      usize,
-   /// `EmojiContext.intention`, 3 (`CHAT`) for the message box.
-   pub intention: usize,
-}
-
-/// The same leaf Android has, answering 3 for profiles first.
+/// Where the runtime makes the `surfaces` notification provider decline.
 ///
-/// `movzx r, byte [ctx + intention]; mov al, 3; mov r2, r; or r2, 2;
-/// cmp r2, 14; jne; ret`. The intention's offset is read back from the
-/// `movzx`, which must address the context argument.
-pub fn emoji_check(image: &Image<'_>) -> Found<EmojiCheck> {
-   let abi = Abi::of(image);
-   // And where the `movzx`'s ModRM sits.
-   let (check, modrm) = match abi {
-      Abi::Win64 => {
-         (
-            Pattern::new("44 0F B6 ?? ?? B0 03 45 89 ?? 41 83 ?? 02 41 83 ?? 0E 75 01 C3"),
-            3,
-         )
-      },
-      Abi::SysV => {
-         (
-            Pattern::new("0F B6 ?? ?? B0 03 89 ?? 83 ?? 02 83 ?? 0E 75 01 C3"),
-            2,
-         )
-      },
-   };
-   let func = one("emoji check", &image.scan(check))?;
-   let (context, _) = reg(abi.arg(1));
-   match image.read(func + modrm, 2) {
-      Some(&[modrm, disp]) if modrm & 0xC7 == 0x40 | context => {
-         Ok(EmojiCheck {
-            func,
-            intention: usize::from(disp),
-         })
-      },
-      _ => Err(format!("emoji check at {func:#x} reads no context byte")),
+/// On System V, `client_access::enforced`'s start, to return false. On Win64,
+/// where that leaf is not confirmed, the `movzx eax, cl` in the predicate's
+/// kind mapping, to zero; the `cmove eax, esi` after it moves an `esi` zeroed
+/// on entry.
+pub fn notification_gate(image: &Image<'_>) -> Found<usize> {
+   /// `client_access::enforced`: `push rax; mov eax, state; add rax, [rdi];
+   /// mov rdi, rax; call read; mov al, [rax + flag]; xor al, 1; pop rcx; ret`.
+   const ENFORCED: Pattern = Pattern::new(
+      "50 B8 ?? ?? ?? ?? 48 03 07 48 89 C7 FF 15 ?? ?? ?? ?? 8A 80 ?? ?? ?? ?? 34 01 59 C3",
+   );
+   /// The predicate's kind-mapping; its `movzx eax, cl` is at offset 9.
+   const MAP: Pattern = Pattern::new("3C 01 B1 02 80 D9 00 3C 02 0F B6 C1 0F 44 C6");
+
+   match Abi::of(image) {
+      Abi::Win64 => Ok(one("notification gate", &image.scan(MAP))? + 9),
+      Abi::SysV => one("notification gate", &image.scan(ENFORCED)),
    }
 }
 
-/// The id the DM list gives its pending friend requests badge.
-pub const FRIENDS_BADGE: &[u8] = b"dm-friends-badge";
-/// The id the DM list gives its message requests badge.
-pub const MESSAGE_REQUESTS_BADGE: &[u8] = b"dm-message-requests-badge";
-
-/// What draws Phoenix's pending friend and message request counts.
-#[derive(Clone, Copy, Debug)]
-pub struct PendingCounts {
-   /// The DM list's row badge, `fn(out, id: &str, count: u32, _, _) -> out`,
-   /// which draws [`FRIENDS_BADGE`] and [`MESSAGE_REQUESTS_BADGE`] only.
-   pub badge:           usize,
-   /// `u32 f(&RelationshipStore)`, the incoming friend and game friend
-   /// requests the DM list's Friends row and the inbox's Friends tab show.
-   pub friend_requests: usize,
-}
-
-/// The DM list draws both badges through one builder, each call just after the
-/// `lea` of its id. The friends count comes from the call whose `eax` the
-/// count argument was copied from.
-pub fn pending_counts(image: &Image<'_>) -> Found<PendingCounts> {
-   let (friends_call, badge) = badge_call(image, FRIENDS_BADGE)?;
-   let (_, requests_badge) = badge_call(image, MESSAGE_REQUESTS_BADGE)?;
-   if badge != requests_badge {
-      return Err(format!(
-         "the DM badges are drawn by {badge:#x} and {requests_badge:#x}"
-      ));
-   }
-   let friend_requests = count_source(image, friends_call)?;
-   function_code(image, friend_requests, "friend requests count")?;
-   if !counts_incoming(image, friend_requests) {
-      return Err(format!(
-         "friend requests count at {friend_requests:#x} compares no type with 3"
-      ));
-   }
-   Ok(PendingCounts {
-      badge,
-      friend_requests,
-   })
-}
-
-/// `u32 f(&RelationshipStore)`, the number on the Home button.
-///
-/// It adds the DM mentions to the friend requests `friend_requests` counts,
-/// inlined but for its one call, which counts the game friend requests. The
-/// Home button is the other caller of that which counts incoming requests and
-/// returns a plain count.
-pub fn home_count(image: &Image<'_>, friend_requests: usize) -> Found<usize> {
-   let game_requests = game_requests(image, friend_requests)?;
-   let counts = callers(image, game_requests)
-      .into_iter()
-      .filter(|&func| {
-         func != friend_requests && !returns_badge(image, func) && counts_incoming(image, func)
-      })
-      .collect::<Vec<_>>();
-   one("Home count", &counts)
-}
-
-/// `(state, count) f(&Store, _)`, a badge built from the same counts as
-/// [`home_count`].
-///
-/// State 2 is a count, state 1 an unread dot. The badge is the caller of the
-/// game friend requests count which returns a count in `edx`.
-pub fn home_badge(image: &Image<'_>, friend_requests: usize) -> Found<usize> {
-   let game_requests = game_requests(image, friend_requests)?;
-   let badges = callers(image, game_requests)
-      .into_iter()
-      .filter(|&func| func != friend_requests && returns_badge(image, func))
-      .collect::<Vec<_>>();
-   one("Home badge", &badges)
-}
-
-/// The one call `friend_requests` makes, which counts the game friend requests.
-fn game_requests(image: &Image<'_>, friend_requests: usize) -> Found<usize> {
-   let calls = straight_calls(image, friend_requests);
-   let [(_, game_requests)] = calls[..] else {
-      return Err(format!(
-         "friend requests count at {friend_requests:#x} makes {} calls, not 1",
-         calls.len()
-      ));
-   };
-   Ok(game_requests)
-}
-
-/// Whether `func` compares a relationship type with 3, an incoming request, as
-/// it opens.
-fn counts_incoming(image: &Image<'_>, func: usize) -> bool {
-   function_code(image, func, "").is_ok_and(|code| {
-      phoenix_hook::x86::disasm(code, func, 0x80)
-         .iter()
-         .any(|line| line.text.starts_with("cmp byte ptr [") && line.text.ends_with("],3"))
-   })
-}
-
-/// Whether `func` can answer state 2 in `eax` and sets `edx` just before its
-/// epilogue.
-fn returns_badge(image: &Image<'_>, func: usize) -> bool {
-   let Ok(code) = function_code(image, func, "") else {
-      return false;
-   };
-   let lines = phoenix_hook::x86::disasm(code, func, usize::MAX);
-   let Some(ret) = lines.iter().position(|line| line.text == "ret") else {
-      return false;
-   };
-   let body = &lines[..ret];
-   let sets_count = body
-      .iter()
-      .rev()
-      .find(|line| !line.text.starts_with("pop ") && !line.text.starts_with("add rsp,"))
-      .is_some_and(|line| line.text.starts_with("mov edx,"));
-   sets_count && body.iter().any(|line| line.text == "mov eax,2")
-}
-
-/// The one `lea` of the UI id `id`.
-fn id_lea(image: &Image<'_>, id: &[u8]) -> Found<usize> {
-   // The ids are packed back to back without a NUL, so `literal` misses them.
-   let leas = image
-      .find_bytes(id)
-      .into_iter()
-      .flat_map(|at| lea_refs(image, at))
-      .collect::<Vec<_>>();
-   one(&format!("{} lea", String::from_utf8_lossy(id)), &leas)
-}
-
-/// The site and callee of the `call` that draws the badge with id `id`, the
-/// first after the `lea` of the id.
-fn badge_call(image: &Image<'_>, id: &[u8]) -> Found<(usize, usize)> {
-   let lea = id_lea(image, id)?;
-   calls_in(image, lea, 0x40).first().copied().ok_or_else(|| {
-      format!(
-         "no call follows the {} lea at {lea:#x}",
-         String::from_utf8_lossy(id)
-      )
-   })
-}
-
-/// Follows the count argument of the `call` at `site` back through register
-/// copies to the call that returned it in `eax`.
-fn count_source(image: &Image<'_>, site: usize) -> Found<usize> {
-   let func = image
-      .function_containing(site)
-      .ok_or_else(|| format!("badge call at {site:#x} is in no function"))?;
-   let code = image
-      .read(func, site - func)
-      .ok_or_else(|| format!("DM list at {func:#x} is unmapped"))?;
-   let lines = phoenix_hook::x86::disasm(code, func, usize::MAX);
-   let mut reg = reg32_name(Abi::of(image).arg(3));
-   for (at, line) in lines.iter().enumerate().rev() {
-      let Some(source) = line.text.strip_prefix(&format!("mov {reg},")) else {
-         continue;
-      };
-      if source != "eax" {
-         if source.contains('[') {
-            return Err(format!(
-               "the friends badge count is loaded from memory at {:#x}",
-               line.addr
-            ));
-         }
-         source.clone_into(&mut reg);
-         continue;
-      }
-      // Win64 pads calls that can unwind with a `nop`.
-      let before = lines[..at].iter().rev().find(|prev| prev.text != "nop");
-      return match before {
-         Some(call) if call.text.starts_with("call ") => {
-            call
-               .target
-               .ok_or_else(|| format!("call at {:#x} has no target", call.addr))
-         },
-         _ => Err(format!("{reg} at {:#x} is no call's result", line.addr)),
-      };
-   }
-   Err(format!("the badge call at {site:#x} has no count source"))
-}
-
-/// The 32-bit name of a 64-bit general register, as the disassembly prints it.
-fn reg32_name(register: Register) -> String {
-   let name = reg_name(register);
-   match name.strip_prefix('r') {
-      Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => format!("{name}d"),
-      Some(rest) => format!("e{rest}"),
-      None => name,
-   }
-}
-
-/// The `jmp [rip]` and 8-byte target [`Image::hook_entry`] writes.
-const ENTRY_JUMP_LEN: usize = 14;
-
-/// The whole instructions opening `func` that an absolute jump covers, for a
-/// hook on a function no fixed prologue describes.
-pub fn entry_prologue(image: &Image<'_>, func: usize) -> Found<Prologue> {
-   let head = image
-      .read(func, 32)
-      .ok_or_else(|| format!("{func:#x} is unmapped"))?;
-   let mut len = 0;
-   for line in phoenix_hook::x86::disasm(head, func, head.len()) {
-      len += line.len;
-      if len < ENTRY_JUMP_LEN {
-         continue;
-      }
-      if !phoenix_hook::x86::relocatable(&head[..len], func) {
-         return Err(format!("{func:#x} opens with code that cannot move"));
-      }
-      let hex = head[..len]
-         .iter()
-         .map(|byte| format!("{byte:02X}"))
-         .collect::<Vec<_>>()
-         .join(" ");
-      let pattern = Pattern::leak(hex).ok_or("prologue bytes make no pattern")?;
-      return Ok(Prologue { pattern, len });
-   }
-   Err(format!("{func:#x} opens with less than a jump's bytes"))
-}
-
-/// Settings page 24's sidebar name, `Phoenix`, and the `PHOENIX` that ends
-/// its id, both relabeled in place.
-#[derive(Clone, Copy, Debug)]
-pub struct SettingsLabel {
-   pub name: usize,
-   pub id:   usize,
-}
-
-/// Page 24's label, from its one loader: `lea rax, [name]` with length 7,
-/// then a load of the id.
-///
-/// The id is `DESKTOP_PHOENIX` through Linux build 2233 and `PHOENIX` after
-/// it. COFF builds keep name and id as one literal, `PhoenixDESKTOP_PHOENIX`;
-/// ELF builds place them apart.
-pub fn settings_label_parts(image: &Image<'_>) -> Found<SettingsLabel> {
-   const NAME: &[u8] = b"Phoenix";
-   const ID: &[u8] = b"PHOENIX";
-   const PREFIX: &[u8] = b"DESKTOP_";
-   let suffixes = image.find_bytes(ID);
-   let ids: Vec<usize> = suffixes
-      .iter()
-      .filter_map(|&suffix| {
-         let start = suffix.checked_sub(PREFIX.len())?;
-         (image.read(start, PREFIX.len())? == PREFIX).then_some(start)
-      })
-      .chain(suffixes.iter().copied())
-      .collect();
-   let mut found: Vec<(usize, usize)> = lea_refs_many(image, &ids)
-      .into_iter()
-      .flat_map(|(id, loads)| loads.into_iter().map(move |lea| (id, lea)))
-      .filter_map(|(id, lea)| {
-         let start = lea.checked_sub(0x30)?;
-         let window = image.read(start, 0x30)?;
-         let at = window
-            .windows(3)
-            .rposition(|w| w == lea_rip(Register::RAX))?;
-         let name = rel32_target(image, start + at + 3)?;
-         let suffix = if image.read(id, ID.len())? == ID {
-            id
-         } else {
-            id + PREFIX.len()
-         };
-         (image.read(name, NAME.len())? == NAME).then_some((name, suffix))
-      })
-      .collect();
-   found.sort_unstable();
-   found.dedup();
-   let (name, id) = one("settings label loader", &found)?;
-   Ok(SettingsLabel { name, id })
-}
-
-/// The `cmp <arg2>, 0xf` immediate in `is_page_visible`, which the runtime
-/// lowers so page 24 is always shown.
-pub fn settings_visibility(image: &Image<'_>) -> Found<usize> {
-   // `movzx ecx, <page>; mov al, 1; lea <arg2>, [rcx-9]; cmp <arg2>, 0xf; ja
-   // ...`
-   let (guard, imm) = match Abi::of(image) {
-      Abi::Win64 => {
-         (
-            Pattern::new("0F B6 C9 B0 01 44 8D 41 F7 41 83 F8 0F 77"),
-            12,
-         )
-      },
-      Abi::SysV => (Pattern::new("40 0F B6 CF B0 01 8D 51 F7 83 FA 0F 77"), 11),
-   };
-   Ok(one("settings visibility guard", &image.scan(guard))? + imm)
-}
-
-/// `host::section`, which renders a settings page, and where its state keeps
-/// the active page.
-pub struct Section {
-   pub func:        usize,
-   pub page_offset: usize,
-}
-
-pub fn settings_section(image: &Image<'_>) -> Found<Section> {
-   /// `mov bl, [r15 + disp32]`, loading `self.active_page`.
-   const ACTIVE_PAGE_LOAD: Pattern = Pattern::new("41 8A 9F ?? ?? ?? ??");
-   let anchor = one("account-loading", &image.find_bytes(b"account-loading"))?;
-   let lea = one("account-loading load", &lea_refs(image, anchor))?;
-   let (func, _) = image
-      .function_bounds(lea)
-      .ok_or("settings section has no unwind entry")?;
-   if !prologues(image).frame.at(image, func) {
-      return Err("settings section prologue changed".to_owned());
-   }
-   let head = image
-      .read(func, 0x160)
-      .ok_or("settings section is unmapped")?;
-   let page_offset = ACTIVE_PAGE_LOAD
-      .find_in(head)
-      .into_iter()
-      .filter_map(|at| imm32(image, func + at + 3))
-      .find(|disp| (0x100..=0x2000).contains(disp))
-      .ok_or("settings section active page load not found")?;
-   Ok(Section { func, page_offset })
+/// How many bytes of `func`'s opening `Image::hook_entry` moves to a
+/// trampoline, or why it cannot.
+pub fn entry_moved(image: &Image<'_>, func: usize) -> Found<usize> {
+   phoenix_hook::x86::displaced(image, func)
+      .map(|displaced| displaced.iter().map(iced_x86::Instruction::len).sum())
+      .map_err(|err| format!("{func:#x}: {err}"))
 }
 
 /// Discord's own GPUI and Mana builders the settings page calls.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Gpui {
    /// The `Location` `div_new` takes, a static in `.rdata`.
    pub caller_loc:       usize,
@@ -1199,199 +821,36 @@ pub struct Gpui {
    pub button_on_click:  usize,
 }
 
-/// The builders, from the Developer Mode row of page 16 and the
-/// `TesterUpdates` sign-in button, which call them in a fixed order.
-#[expect(clippy::too_many_lines, reason = "one block per builder call site")]
-pub fn gpui(image: &Image<'_>) -> Found<Gpui> {
-   let abi = Abi::of(image);
-   let dev = one(
-      "set-devmode",
-      &image.find_bytes(b"set-devmodeDeveloper Mode"),
-   )?;
-   let lea_dev = one("set-devmode load", &lea_refs(image, dev))?;
-   let before_dev = calls_in(image, lea_dev - 0x70, 0x70);
-   let after_dev = calls_in(image, lea_dev, 0x240);
-   if before_dev.len() < 3 || after_dev.len() < 9 {
-      return Err(format!(
-         "page 16 call counts changed ({}, {})",
-         before_dev.len(),
-         after_dev.len()
-      ));
-   }
-   let (div_new_call, div_new) = before_dev[0];
-   let caller_loc =
-      arg1_lea_before(image, abi, div_new_call).ok_or("div_new Location not found")?;
-   let switch_on_change = after_dev[7].1;
-   let alloc_or_oom = calls_in(image, switch_on_change, 0x50)
-      .first()
-      .ok_or("alloc_or_oom not found in Switch::on_change")?
-      .1;
-
-   let btn = one(
-      "tester-updates-sign-in",
-      &literal(image, b"tester-updates-sign-in"),
-   )?;
-   let lea_btn = one("tester-updates-sign-in load", &lea_refs(image, btn))?;
-   let after_btn = calls_in(image, lea_btn, 0x1D0);
-   if after_btn.len() < 6 {
-      return Err(format!(
-         "TesterUpdates call count changed ({})",
-         after_btn.len()
-      ));
-   }
-   // `ActionRow` is the callee that opens with `div_new` and `flex`,
-   // `Button::on_click` the call before it and `Div::into_any_element` the one
-   // after. ELF builds drop a temporary in between, so the order is all that
-   // holds.
-   let div_flex = before_dev[1].1;
-   let (row_at, ar_calls) = after_btn
-      .iter()
-      .enumerate()
-      .skip(1)
-      .find_map(|(at, &(_, callee))| {
-         let (start, end) = image.function_bounds(callee)?;
-         let calls = calls_in(image, start, end - start);
-         (calls.first().map(|&(_, first)| first) == Some(div_new)
-            && calls.iter().take(4).any(|&(_, callee)| callee == div_flex))
-         .then_some((at, calls))
-      })
-      .ok_or("ActionRow no longer calls div_new and flex first")?;
-   let action_row = after_btn[row_at].1;
-   let div_into_any = after_btn
-      .get(row_at + 1)
-      .ok_or("Div::into_any_element not found after ActionRow")?
-      .1;
-   // Two blocks, a `div_new` each, that end in `div_child_div`. The first
-   // builds its text column three calls before that; the second's child
-   // before it is the button.
-   let second = ar_calls[1..]
-      .iter()
-      .position(|&(_, callee)| callee == div_new)
-      .ok_or("ActionRow builds one Div")?
-      + 1;
-   let div_child_div = ar_calls[second - 1].1;
-   let last_child = ar_calls
-      .iter()
-      .rposition(|&(_, callee)| callee == div_child_div)
-      .filter(|&at| at > second + 1 && second >= 4)
-      .ok_or("ActionRow no longer adds its children with div_child_div")?;
-   let div_child_button = ar_calls[last_child - 1].1;
-   let text_block = ar_calls[second - 4].1;
-   // Every style setter fetches the style first, so `div_style_mut` is the
-   // first call most of the row's setters make.
-   let mut firsts: HashMap<usize, usize> = HashMap::new();
-   for &(_, callee) in &ar_calls[..second] {
-      if let Some(&(_, first)) = calls_in(image, callee, 0x40).first() {
-         *firsts.entry(first).or_default() += 1;
-      }
-   }
-   let mut ranked: Vec<(usize, usize)> = firsts
-      .into_iter()
-      .filter(|&(first, count)| first != div_new && count >= 2)
-      .map(|(first, count)| (count, first))
-      .collect();
-   ranked.sort_unstable_by(|a, b| b.cmp(a));
-   let div_style_mut = clear_winner("div_style_mut", &ranked, 2)?;
-
-   // `SmallVec::<[AnyElement; 2]>::push`, after `lea arg0, [div + 0x40]`.
-   let child_calls = calls_in(image, div_child_div, 0x60);
-   let div_push_any = (child_calls.len() >= 2
-      && image.read(div_child_div, 0x50).is_some_and(|code| {
-         (0..code.len()).any(|at| lea_disp8(&code[at..], abi.arg(0)) == Some(0x40))
-      }))
-   .then(|| child_calls[1].1);
-   // `SharedString::into_any_element`, beside `div_child_div`, drops the
-   // `SharedString` it moved: `cmp r8, 0xff; je ..; cmp r8, 0x19`, on whichever
-   // register the compiler loaded the tag into.
-   let tag_checks: Vec<(Vec<u8>, Vec<u8>)> = [
-      Register::RAX,
-      Register::RCX,
-      Register::RDX,
-      Register::RBX,
-      Register::RSI,
-      Register::RDI,
-      Register::R8,
-      Register::R9,
-      Register::R10,
-      Register::R11,
-      Register::R12,
-      Register::R13,
-      Register::R14,
-      Register::R15,
-   ]
-   .into_iter()
-   .map(|register| (cmp_byte(register, 0xFF), cmp_byte(register, 0x19)))
-   .collect();
-   let str_into_any = calls_in(image, div_child_div, 0x400)
-      .into_iter()
-      .map(|(_, target)| target)
-      .find(|&target| {
-         image.read(target, 0x100).is_some_and(|body| {
-            tag_checks.iter().any(|(none, arc)| {
-               body
-                  .windows(2 * none.len() + 2)
-                  .any(|w| w.starts_with(none) && w.ends_with(arc))
-            })
-         })
-      });
-
-   Ok(Gpui {
-      caller_loc,
-      div_new,
-      div_flex,
-      div_flex_col: before_dev[2].1,
-      div_style_mut,
-      div_child_div,
-      div_child_button,
-      div_into_any,
-      div_push_any,
-      str_into_any,
-      text_block,
-      switch_new: after_dev[0].1,
-      switch_into_div: after_dev[8].1,
-      button_new: after_btn[0].1,
-      action_row,
-      alloc_or_oom,
-      switch_label: after_dev[2].1,
-      switch_desc: after_dev[5].1,
-      switch_on_change,
-      button_on_click: after_btn[row_at - 1].1,
-   })
-}
-
-/// The target of the last `lea arg1, [rip + disp32]` in the 32 bytes before
-/// `call`.
-fn arg1_lea_before(image: &Image<'_>, abi: Abi, call: usize) -> Option<usize> {
-   let start = call.checked_sub(0x20)?;
-   let bytes = image.read(start, 0x20)?;
-   let lea = lea_rip(abi.arg(1));
-   (0..=bytes.len() - 7)
-      .rev()
-      .find(|&idx| bytes[idx..idx + 3] == lea)
-      .and_then(|idx| rel32_target(image, start + idx + 3))
-}
-
 /// `StyleRefinement` field offsets, read by name from its derived `Debug`.
 /// Edges are `[top, right, bottom, left]`, corners `[top_left, top_right,
 /// bottom_right, bottom_left]` and sizes `[width, height]`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct StyleOffsets {
    /// `StyleRefinement` bytes, from `Interactivity::default`'s box.
    pub bytes:           usize,
    pub font_size:       usize,
    pub line_height:     usize,
    pub font_family:     usize,
+   /// `Option<FontWeight>`, which builds from before it may not print.
+   pub font_weight:     Option<usize>,
    pub text_color:      usize,
    pub white_space:     usize,
    pub flex_shrink:     usize,
+   pub opacity:         usize,
    pub background:      usize,
    pub border_color:    usize,
    pub overflow_x:      usize,
+   /// `Option<bool>`: a box scrolling one axis keeps the other axis's wheel
+   /// for its parents. Builds from before it may not print.
+   pub restrict_scroll: Option<usize>,
+   pub overflow_y:      usize,
    pub position:        usize,
    pub flex_wrap:       usize,
    pub display:         usize,
    pub align_items:     usize,
    pub justify_content: usize,
+   /// `Option<CursorStyle>`, the pointer shown over the element.
+   pub mouse_cursor:    usize,
    pub border_widths:   [usize; 4],
    pub corner_radii:    [usize; 4],
    pub padding:         [usize; 4],
@@ -1399,11 +858,12 @@ pub struct StyleOffsets {
    pub gap:             [usize; 2],
    pub size:            [usize; 2],
    pub min_size:        [usize; 2],
+   pub max_size:        [usize; 2],
 }
 
 /// `gpui::Div`: its size, `SmallVec<[AnyElement; 2]>` children, and boxed
 /// `Interactivity`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct DivLayout {
    pub size:               usize,
    pub children:           usize,
@@ -1412,7 +872,7 @@ pub struct DivLayout {
 }
 
 /// `mana_gpui::components::switch::Switch`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct SwitchLayout {
    pub size:        usize,
    pub label:       usize,
@@ -1421,7 +881,7 @@ pub struct SwitchLayout {
 }
 
 /// `mana_gpui::components::button::Button`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ButtonLayout {
    pub size:     usize,
    pub on_click: usize,
@@ -1431,7 +891,7 @@ pub struct ButtonLayout {
 }
 
 /// What the settings page and accessories build by hand.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct GpuiLayout {
    pub style:  StyleOffsets,
    pub div:    DivLayout,
@@ -1507,6 +967,7 @@ fn style_offsets(image: &Image<'_>, bytes: usize) -> Found<StyleOffsets> {
 
 /// [`StyleOffsets`] from `StyleRefinement`'s fields by name, as either
 /// architecture's `Debug` reader returns them, checked against its size.
+#[expect(clippy::too_many_lines, reason = "one line per StyleRefinement field")]
 pub(crate) fn style_from_fields(
    fields: &HashMap<String, usize>,
    bytes: usize,
@@ -1536,17 +997,22 @@ pub(crate) fn style_from_fields(
       font_size: get("text.font_size")?,
       line_height: get("text.line_height")?,
       font_family: get("text.font_family")?,
+      font_weight: fields.get("text.font_weight").copied(),
       text_color: get("text.color")?,
       white_space: get("text.white_space")?,
       flex_shrink: get("flex_shrink")?,
+      opacity: get("opacity")?,
       background: get("background")?,
       border_color: get("border_color")?,
       overflow_x: get("overflow.x")?,
+      restrict_scroll: fields.get("restrict_scroll_to_axis").copied(),
+      overflow_y: get("overflow.y")?,
       position: get("position")?,
       flex_wrap: get("flex_wrap")?,
       display: get("display")?,
       align_items: get("align_items")?,
       justify_content: get("justify_content")?,
+      mouse_cursor: get("mouse_cursor")?,
       border_widths: edges("border_widths")?,
       corner_radii: [
          get("corner_radii.top_left")?,
@@ -1559,6 +1025,7 @@ pub(crate) fn style_from_fields(
       gap: axes("gap")?,
       size: axes("size")?,
       min_size: axes("min_size")?,
+      max_size: axes("max_size")?,
    };
    // The widest value the runtime writes into each field: `Option<Hsla>` is
    // 20 bytes, `Option<Background>` 0x48, a `SharedString` 24, a length 8.
@@ -1566,17 +1033,22 @@ pub(crate) fn style_from_fields(
       (style.font_size, 8),
       (style.line_height, 8),
       (style.font_family, 24),
+      (style.font_weight.unwrap_or_default(), 8),
       (style.text_color, 20),
       (style.white_space, 1),
       (style.flex_shrink, 8),
+      (style.opacity, 8),
       (style.background, 0x48),
       (style.border_color, 20),
       (style.overflow_x, 1),
+      (style.restrict_scroll.unwrap_or_default(), 1),
+      (style.overflow_y, 1),
       (style.position, 1),
       (style.flex_wrap, 1),
       (style.display, 1),
       (style.align_items, 1),
       (style.justify_content, 1),
+      (style.mouse_cursor, 1),
    ];
    let lengths = [
       &style.border_widths[..],
@@ -1586,6 +1058,7 @@ pub(crate) fn style_from_fields(
       &style.gap,
       &style.size,
       &style.min_size,
+      &style.max_size,
    ]
    .into_iter()
    .flatten()
@@ -1792,129 +1265,6 @@ pub fn gpui_layouts(image: &Image<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
    })
 }
 
-/// `MessageRow::render`, and where its message keeps the id.
-pub struct MessageRow {
-   pub func:          usize,
-   pub msg_id_offset: usize,
-}
-
-/// The one function calling every helper that formats `message-content-{id}`.
-/// Builds since November 2026 keep two copies of the template, one per helper.
-pub fn message_row(image: &Image<'_>) -> Found<MessageRow> {
-   /// `lea rax, [rcx + disp32]`, the id the template formats.
-   const MSG_ID_LEA: Pattern = Pattern::new("48 8D 81 ?? ?? ?? ??");
-   let anchors = image.find_bytes(b"\x10message-content-\xc0\x00");
-   if anchors.is_empty() {
-      return Err("message-content template not found".to_owned());
-   }
-   let leas = anchors
-      .into_iter()
-      .flat_map(|anchor| lea_refs(image, anchor))
-      .collect::<Vec<_>>();
-   if leas.is_empty() {
-      return Err("nothing loads the message-content template".to_owned());
-   }
-   let msg_id_offset = leas
-      .iter()
-      .find_map(|&lea| {
-         let start = lea.saturating_sub(0x60);
-         let window = image.read(start, lea - start)?;
-         MSG_ID_LEA
-            .find_in(window)
-            .into_iter()
-            .rev()
-            .filter_map(|at| imm32(image, start + at + 3))
-            .find(|disp| (0x100..=0x2000).contains(disp))
-      })
-      .ok_or("message id load not found near the template")?;
-   let helpers = leas
-      .iter()
-      .filter_map(|&lea| Some(image.function_bounds(lea)?.0))
-      .collect::<HashSet<_>>();
-   let common = helpers
-      .iter()
-      .map(|&helper| callers(image, helper))
-      .filter(|parents| !parents.is_empty())
-      .reduce(|common, parents| common.intersection(&parents).copied().collect())
-      .unwrap_or_default();
-   let func = one(
-      "MessageRow::render",
-      &common.into_iter().collect::<Vec<_>>(),
-   )?;
-   if !prologues(image).row.at(image, func) {
-      return Err("MessageRow::render prologue changed".to_owned());
-   }
-   Ok(MessageRow {
-      func,
-      msg_id_offset,
-   })
-}
-
-/// `build_message_body`, and where its message and row colors sit.
-pub struct MessageBody {
-   pub func:              usize,
-   pub msg_id_offset:     usize,
-   pub row_colors_offset: usize,
-}
-
-/// The function `MessageRow::render` calls that loads the `message-edited-`
-/// template.
-pub fn message_body(image: &Image<'_>, render_row: usize) -> Found<MessageBody> {
-   // `mov rcx, [arg0 + disp32]`, loading the message id.
-   let mut msg_id_mov = rm_disp8(0x8B, Register::RCX, Abi::of(image).arg(0));
-   msg_id_mov[2] += 0x40;
-   let anchor = one(
-      "message-edited template",
-      &image.find_bytes(b"\x0fmessage-edited-\xc0\x00"),
-   )?;
-   let mut found = lea_refs(image, anchor)
-      .into_iter()
-      .filter_map(|lea| Some(image.function_bounds(lea)?.0))
-      .filter(|&func| prologues(image).row.at(image, func))
-      .filter(|&func| callers(image, func).contains(&render_row))
-      .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   let func = one("message body builder", &found)?;
-   let head = image
-      .read(func, 0x120)
-      .ok_or("message body builder is unmapped")?;
-   let msg_id_offset = head[..0x100]
-      .windows(3)
-      .enumerate()
-      .filter(|(_, w)| *w == msg_id_mov)
-      .filter_map(|(at, _)| imm32(image, func + at + 3))
-      .find(|disp| (0x100..=0x800).contains(disp))
-      .ok_or("message body id load not found")?;
-   // Three `mov r32, imm32` with consecutive `RowColors` field offsets
-   // `+0xc`, `+0x8` and `+0x4`. Newer builds take `lea r64, [arg1 + RowColors]`
-   // and pick the fields with `push imm8; pop`.
-   let arg1 = number(Abi::of(image).arg(1));
-   let row_colors_offset = head
-      .windows(15)
-      .enumerate()
-      .filter(|(_, w)| [w[0], w[5], w[10]].iter().all(|&op| op & 0xF8 == 0xB8))
-      .find_map(|(at, _)| {
-         let (a, c, d) = (
-            imm32(image, func + at + 1)?,
-            imm32(image, func + at + 6)?,
-            imm32(image, func + at + 11)?,
-         );
-         (a == c + 4 && c == d + 4 && (0x100..=0x400).contains(&d)).then(|| d - 4)
-      })
-      .or_else(|| {
-         mem_operands(head, 0x8D)
-            .find(|&(_, base, disp)| base == arg1 && (0x100..=0x400).contains(&disp))
-            .map(|(_, _, disp)| disp)
-      })
-      .ok_or("message body row colors not found")?;
-   Ok(MessageBody {
-      func,
-      msg_id_offset,
-      row_colors_offset,
-   })
-}
-
 /// A hex displacement as `disasm` prints it, like `1F8h`.
 fn hex_disp(text: &str) -> Option<usize> {
    usize::from_str_radix(text.strip_suffix('h')?, 16).ok()
@@ -1922,14 +1272,40 @@ fn hex_disp(text: &str) -> Option<usize> {
 
 /// What the island in front of a hooked call hands its detour after the
 /// callee's own arguments, and what frame slots are read from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Frame {
    /// A register of the caller: `rbp`, which Win64 frames address their slots
    /// from, or a callee-saved register holding a pointer the detour reads.
-   Reg(Register),
+   Reg(#[serde(with = "register")] Register),
    /// The caller's `rsp` at the call. System V frames address their slots
    /// from it, keeping no frame pointer.
    Stack,
+}
+
+/// A register by its `iced_x86` number, for saved locator results.
+mod register {
+   use iced_x86::Register;
+   use serde::{
+      Deserialize,
+      Deserializer,
+      Serializer,
+      de::Error,
+   };
+
+   #[expect(
+      clippy::trivially_copy_pass_by_ref,
+      reason = "serde's `with` passes the field by reference"
+   )]
+   pub fn serialize<S: Serializer>(register: &Register, serializer: S) -> Result<S::Ok, S::Error> {
+      serializer.serialize_u8(*register as u8)
+   }
+
+   pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Register, D::Error> {
+      let number = u8::deserialize(deserializer)?;
+      Register::values()
+         .find(|register| *register as u8 == number)
+         .ok_or_else(|| D::Error::custom(format!("no register {number}")))
+   }
 }
 
 impl Frame {
@@ -1991,6 +1367,23 @@ fn slot_of(operand: &str, base: &str) -> Option<usize> {
       || disp.parse().ok(),
       |hex| usize::from_str_radix(hex, 16).ok(),
    )
+}
+
+/// [`slot_of`] for slots on either side of the base, like `[rbp-50h]`.
+fn signed_slot(operand: &str, base: &str) -> Option<isize> {
+   if let Some(slot) = slot_of(operand, base) {
+      return isize::try_from(slot).ok();
+   }
+   let disp = operand
+      .strip_prefix('[')?
+      .strip_suffix(']')?
+      .strip_prefix(base)?
+      .strip_prefix('-')?;
+   let disp = disp.strip_suffix('h').map_or_else(
+      || disp.parse::<isize>().ok(),
+      |hex| isize::from_str_radix(hex, 16).ok(),
+   )?;
+   Some(-disp)
 }
 
 /// The callee of the call `line` decodes: `call rel32`, or through a pointer
@@ -2076,6 +1469,7 @@ fn returned_into(
 }
 
 /// The member list's row renderer, and where its name joins the row.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct MemberRow {
    pub func: usize,
    pub name: MemberName,
@@ -2087,7 +1481,7 @@ pub struct MemberRow {
 /// closure keeps its environment pointer in a frame slot on Win64 and in a
 /// callee-saved register on System V, and the environment a pointer to the
 /// member's user id.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MemberName {
    pub sites:        Vec<usize>,
    /// What the islands hand the detour.
@@ -2240,7 +1634,7 @@ pub fn member_row(image: &Image<'_>) -> Found<MemberRow> {
 /// with `Div::child` by value, `(sret, div, &name) -> Div`. One-to-one DMs keep
 /// their recipient as an `Option<UserId>` copied into two frame slots, the
 /// one the row's presence dot (`dm-status`) is keyed by; group DMs have none.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DmRow {
    pub func:  usize,
    /// The call adding the name box.
@@ -2398,7 +1792,7 @@ pub fn dm_row(image: &Image<'_>) -> Found<DmRow> {
 ///
 /// Headers are not GPUI `Div`s but Discord's own `Rc<Node>` handles: every
 /// builder call takes the handle and returns it, cloned first when shared.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MessageHeader {
    /// The calls adding the name, one per display mode.
    pub sites:      Vec<HeaderSite>,
@@ -2410,7 +1804,7 @@ pub struct MessageHeader {
 }
 
 /// Discord's node SVG leaf, drawn from an asset path.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct NodeSvg {
    /// `svg_new(out, path ptr, path len, size: f32)`.
    pub new:   usize,
@@ -2422,8 +1816,35 @@ pub struct NodeSvg {
    pub size:  usize,
 }
 
+/// Discord's node text: a node of its own, colored, holding a text child.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NodeText {
+   /// `node_new() -> node`, taking nothing.
+   pub new:   usize,
+   /// `text_color(node, rgba: u32) -> node`, `0xRRGGBBAA` as GPUI's `rgba`.
+   pub color: usize,
+   /// `push_text(node, &text) -> node`, moving a 24-byte `SmolStr` in.
+   pub push:  usize,
+}
+
+/// The typography of the author's name in message headers.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NameStyle {
+   /// `typography(node, style: u32) -> node`, setting the font, size, weight
+   /// and line height of Discord's text style `style`.
+   pub typography:  usize,
+   /// The name's text style, before a setting adds to it for bolder names.
+   pub style:       u32,
+   /// `scale(px: f32) -> f32`, applying Discord's zoom to a size.
+   pub scale:       usize,
+   /// `line_height(node, px: f32) -> node`.
+   pub line_height: usize,
+   /// The name's line height before `scale`, in px.
+   pub height:      f32,
+}
+
 /// A `call child_node` adding the name wrapper to a header row.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HeaderSite {
    pub site: usize,
    /// `[frame+slot]` holds the message id at the call.
@@ -2465,8 +1886,9 @@ fn written(line: &phoenix_hook::x86::Line) -> Option<&str> {
    Some(operands.split_once(',')?.0)
 }
 
-/// Locates [`MessageHeader`]. `body` is [`message_body`]'s function, whose
-/// auto-moderation avatar fallback draws a node SVG leaf.
+/// Locates [`MessageHeader`]. `body` is the function
+/// [`crate::locate::message::message_body`] found, whose auto-moderation
+/// avatar fallback draws a node SVG leaf.
 ///
 /// Every row builder adds the name with `mov child,from; call child_node`,
 /// where `from`, a register or a frame slot, holds what one function called
@@ -2541,10 +1963,33 @@ fn header_builder(image: &Image<'_>, func: usize, anchor: usize) -> Found<(usize
       .iter()
       .position(|line| line.target == Some(anchor))
       .ok_or("header app tag load not decoded")?;
-   let slot = lines[template.saturating_sub(8)..template]
-      .iter()
+   let volatile: &[&str] = match abi {
+      Abi::Win64 => &["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"],
+      Abi::SysV => &["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
+   };
+   // The id's address is stored into the format arguments from a register a
+   // `lea reg,[frame+slot]` set, right before the template or, on Windows
+   // gb71ec80, at the top of the builder into a callee-saved register.
+   let slot = (template.saturating_sub(8)..template)
       .rev()
-      .find_map(|line| slot_of(line.text.strip_prefix("lea rax,")?, &base))
+      .find_map(|at| {
+         let (dest, reg) = lines[at].text.strip_prefix("mov ")?.split_once(',')?;
+         if !dest.starts_with('[') {
+            return None;
+         }
+         let set = lines[..at]
+            .iter()
+            .rev()
+            .take_while(|line| !(volatile.contains(&reg) && line.text.starts_with("call ")))
+            .find(|line| written(line) == Some(reg))?;
+         slot_of(
+            set.text
+               .strip_prefix("lea ")?
+               .strip_prefix(reg)?
+               .strip_prefix(',')?,
+            &base,
+         )
+      })
       .ok_or("header message id slot not found")?;
    let mut adds = Vec::new();
    for at in 1..lines.len() {
@@ -2615,40 +2060,52 @@ fn node_svg(image: &Image<'_>, body: usize) -> Found<NodeSvg> {
    svg_news.dedup();
    let svg_new = one("node svg_new", &svg_news)?;
 
-   // In the body: `lea out,[frame+leaf]; ...; call svg_new`, then
-   // `mov dword ptr [frame+color],1` and the call pushing the leaf.
+   // `lea out,[frame+leaf]; ...; call svg_new`, then
+   // `mov dword ptr [frame+color],1` and the call pushing the leaf. Windows
+   // gb71ec80 draws it in a function the body calls, at negative offsets.
    let leaf_arg = format!("lea {},", reg_name(abi.arg(0)));
-   let lines = phoenix_hook::x86::disasm(
-      function_code(image, body, "message body")?,
-      body,
-      usize::MAX,
-   );
-   let (push_svg, svg_color) = lines
-      .iter()
-      .enumerate()
-      .filter(|(_, line)| callee(image, line) == Some(svg_new))
-      .find_map(|(at, _)| {
-         let leaf = lines[at.saturating_sub(8)..at]
-            .iter()
-            .rev()
-            .find_map(|line| slot_of(line.text.strip_prefix(&leaf_arg)?, &base))?;
-         let after = &lines[at + 1..(at + 24).min(lines.len())];
-         let push = after.iter().find(|line| line.text.starts_with("call "))?;
-         let tag = after
-            .iter()
-            .take_while(|line| line.addr < push.addr)
-            .find_map(|line| {
-               slot_of(
-                  line
-                     .text
-                     .strip_prefix("mov dword ptr ")?
-                     .strip_suffix(",1")?,
-                  &base,
-               )
-            })?;
-         Some((callee(image, push)?, tag.checked_sub(leaf)?))
-      })
-      .ok_or("node SVG leaf push not found in the message body")?;
+   let leaf_push = |func: usize| {
+      let lines = phoenix_hook::x86::disasm(function_code(image, func, "").ok()?, func, usize::MAX);
+      lines
+         .iter()
+         .enumerate()
+         .filter(|(_, line)| callee(image, line) == Some(svg_new))
+         .find_map(|(at, _)| {
+            let leaf = lines[at.saturating_sub(8)..at]
+               .iter()
+               .rev()
+               .find_map(|line| signed_slot(line.text.strip_prefix(&leaf_arg)?, &base))?;
+            let after = &lines[at + 1..(at + 24).min(lines.len())];
+            let push = after.iter().find(|line| line.text.starts_with("call "))?;
+            let tag = after
+               .iter()
+               .take_while(|line| line.addr < push.addr)
+               .find_map(|line| {
+                  signed_slot(
+                     line
+                        .text
+                        .strip_prefix("mov dword ptr ")?
+                        .strip_suffix(",1")?,
+                     &base,
+                  )
+               })?;
+            Some((callee(image, push)?, usize::try_from(tag - leaf).ok()?))
+         })
+   };
+   let mut scanned = straight_calls(image, body)
+      .into_iter()
+      .map(|(_, callee)| callee)
+      .chain([body])
+      .collect::<Vec<_>>();
+   scanned.sort_unstable();
+   scanned.dedup();
+   let mut pushes = scanned
+      .into_iter()
+      .filter_map(leaf_push)
+      .collect::<Vec<_>>();
+   pushes.sort_unstable();
+   pushes.dedup();
+   let (push_svg, svg_color) = one("node SVG leaf push near the message body", &pushes)?;
    if !(4..0x30).contains(&svg_color) {
       return Err(format!("node SVG color at {svg_color:#x}"));
    }
@@ -2680,12 +2137,246 @@ fn node_svg(image: &Image<'_>, body: usize) -> Found<NodeSvg> {
    })
 }
 
+/// Locates [`NodeText`] from the header builders `header` found.
+///
+/// `child_node` wraps its child as tag 0 and pushes it with one call; the text
+/// push wraps its `SmolStr` as tag 1 and pushes it with that same call. Every
+/// node the builders make opens a chain with `node_new`, which reads no
+/// argument, and the timestamp is colored with `text_color`, which converts
+/// the color into a stack slot and sets the node's color from that slot.
+pub fn node_text(image: &Image<'_>, header: &MessageHeader) -> Found<NodeText> {
+   let abi = Abi::of(image);
+   let arg0 = reg_name(abi.arg(0));
+   let arg1 = reg_name(abi.arg(1));
+   let push_child = calls_in(image, header.child_node, 0x30)
+      .first()
+      .ok_or("child_node calls nothing")?
+      .1;
+   let reads_child = format!("movups xmm0,[{arg1}]");
+   let tags_text = format!("mov dword ptr [{arg1}],1");
+   let kind = format!("lea {},", reg_name(abi.arg(2)));
+   let kind_of = |func: usize, len: usize| {
+      let code = image.read(func, len)?;
+      phoenix_hook::x86::disasm(code, func, 24)
+         .iter()
+         .find(|line| line.text.starts_with(&kind))
+         .and_then(|line| line.target)
+   };
+   let child_kind = kind_of(header.child_node, 0x30).ok_or("child_node passes no node kind")?;
+   let mut pushes = callers(image, push_child)
+      .into_iter()
+      .filter(|&func| {
+         image.read(func, 0x40).is_some_and(|code| {
+            let head = phoenix_hook::x86::disasm(code, func, 12);
+            head.iter().any(|line| line.text == reads_child)
+               && head.iter().any(|line| line.text == tags_text)
+         }) && kind_of(func, 0x60) == Some(child_kind)
+      })
+      .collect::<Vec<_>>();
+   pushes.sort_unstable();
+   let push = one("node push_text", &pushes)?;
+
+   let builders = header_builders(image, header);
+   let chained = format!("mov {arg0},rax");
+   let mut opens = HashMap::<usize, usize>::new();
+   let mut colors = HashMap::<usize, HashSet<usize>>::new();
+   for &func in &builders {
+      let lines = phoenix_hook::x86::disasm(
+         function_code(image, func, "header builder")?,
+         func,
+         usize::MAX,
+      );
+      for (at, line) in lines.iter().enumerate() {
+         let Some(target) = callee(image, line) else {
+            continue;
+         };
+         // Win64 puts a `nop` and drop flag stores between the call and the
+         // chained `mov`.
+         let chains = lines[at + 1..]
+            .iter()
+            .take(8)
+            .take_while(|next| !next.text.starts_with("call "))
+            .any(|next| next.text == chained);
+         if chains && takes_nothing(image, target) {
+            *opens.entry(target).or_default() += 1;
+         }
+         if converts_color(image, target, push_child, &arg0, &arg1) {
+            colors.entry(target).or_default().insert(func);
+         }
+      }
+   }
+   // The builders open more nodes than anything else they chain from.
+   let most = opens.values().copied().max().unwrap_or(0);
+   let news = opens
+      .into_iter()
+      .filter(|&(_, count)| count == most && count >= 2)
+      .map(|(func, _)| func)
+      .collect::<Vec<_>>();
+   let new = one("node_new", &news)?;
+   // Each header colors its timestamp; other colors are set by one builder.
+   let colors = colors
+      .into_iter()
+      .filter(|(_, by)| by.len() == builders.len())
+      .map(|(func, _)| func)
+      .collect::<Vec<_>>();
+   let color = one("node text_color", &colors)?;
+   Ok(NodeText { new, color, push })
+}
+
+/// Locates [`NameStyle`] in the header builders or the calls they make.
+///
+/// The name builder picks its style as `add reg,base; mov arg1,reg; call
+/// typography`, then sets the line height as `movss xmm0,[height]; call
+/// scale; call line_height`.
+pub fn name_style(image: &Image<'_>, header: &MessageHeader) -> Found<NameStyle> {
+   let arg1 = Abi::of(image).arg(1);
+   let mut funcs = header_builders(image, header);
+   for builder in funcs.clone() {
+      let code = function_code(image, builder, "header builder")?;
+      funcs.extend(
+         calls_in(image, builder, code.len())
+            .into_iter()
+            .map(|(_, func)| func),
+      );
+   }
+   funcs.sort_unstable();
+   funcs.dedup();
+   let mut styles = funcs
+      .into_iter()
+      .filter_map(|func| styles_name(image, func, arg1))
+      .collect::<Vec<_>>();
+   styles.sort_by_key(|style| style.typography);
+   styles.dedup();
+   one("name style", &styles)
+}
+
+/// The functions holding the header name calls.
+fn header_builders(image: &Image<'_>, header: &MessageHeader) -> Vec<usize> {
+   let mut builders = header
+      .sites
+      .iter()
+      .filter_map(|site| Some(image.function_bounds(site.site)?.0))
+      .collect::<Vec<_>>();
+   builders.sort_unstable();
+   builders.dedup();
+   builders
+}
+
+/// The [`NameStyle`] `func` sets on a node, if it styles one as a name.
+fn styles_name(image: &Image<'_>, func: usize, arg1: Register) -> Option<NameStyle> {
+   let lines = phoenix_hook::x86::disasm(function_code(image, func, "").ok()?, func, usize::MAX);
+   lines.iter().enumerate().find_map(|(at, line)| {
+      let (reg, base) = line.text.strip_prefix("add ")?.split_once(',')?;
+      let style = hex_disp(base).or_else(|| base.parse().ok())?;
+      let window = &lines[at + 1..lines.len().min(at + 12)];
+      let call = window
+         .iter()
+         .position(|line| line.text.starts_with("call "))?;
+      let moved = window[..call].iter().any(|line| {
+         line
+            .text
+            .strip_prefix("mov ")
+            .and_then(|operands| operands.split_once(','))
+            .is_some_and(|(to, from)| from == reg && names_register(to, arg1))
+      });
+      if reg.contains('[') || !moved || style >= 0x100 {
+         return None;
+      }
+      let typography = callee(image, &window[call])?;
+      let after = &lines[at + 2 + call..lines.len().min(at + 48 + call)];
+      let load = after.windows(2).position(|pair| {
+         pair[0].text.starts_with("movss xmm0,[")
+            && pair[0].target.is_some()
+            && callee(image, &pair[1]).is_some()
+      })?;
+      let height = f32::from_le_bytes(image.read(after[load].target?, 4)?.try_into().ok()?);
+      let scale = callee(image, after.get(load + 1)?)?;
+      let line_height = after[load + 2..]
+         .iter()
+         .find_map(|line| callee(image, line))?;
+      ((8.0..=64.0).contains(&height)).then_some(NameStyle {
+         typography,
+         style: u32::try_from(style).ok()?,
+         scale,
+         line_height,
+         height,
+      })
+   })
+}
+
+/// Whether `func` makes its first call before naming any argument register.
+fn takes_nothing(image: &Image<'_>, func: usize) -> bool {
+   let Some(code) = image.read(func, 0x20) else {
+      return false;
+   };
+   let abi = Abi::of(image);
+   let args = (0..4).map(|index| abi.arg(index)).collect::<Vec<_>>();
+   phoenix_hook::x86::disasm(code, func, 8)
+      .iter()
+      .take_while(|line| !line.text.starts_with("call "))
+      .all(|line| !args.iter().any(|&arg| names_register(&line.text, arg)))
+}
+
+/// Whether `text` names `reg` at any width, like `ecx` for `rcx`.
+fn names_register(text: &str, reg: Register) -> bool {
+   let widths: &[&str] = match reg_name(reg).as_str() {
+      "rcx" => &["rcx", "ecx", "cx", "cl"],
+      "rdx" => &["rdx", "edx", "dx", "dl"],
+      "rsi" => &["rsi", "esi", "si", "sil"],
+      "rdi" => &["rdi", "edi", "di", "dil"],
+      "r8" => &["r8", "r8d", "r8w", "r8b"],
+      "r9" => &["r9", "r9d", "r9w", "r9b"],
+      _ => &[],
+   };
+   text
+      .split(|c: char| !c.is_ascii_alphanumeric())
+      .any(|word| widths.contains(&word))
+}
+
+/// Whether `func` is `lea arg0,[rsp+X]; call; lea arg1,[rsp+X]; ...; call`,
+/// converting its second argument into `[rsp+X]` and setting that on the node
+/// (the child pushes convert their argument the same way, then push it).
+fn converts_color(
+   image: &Image<'_>,
+   func: usize,
+   push_child: usize,
+   arg0: &str,
+   arg1: &str,
+) -> bool {
+   let calls = straight_calls(image, func);
+   if calls.len() != 2 || calls[1].1 == push_child {
+      return false;
+   }
+   let Ok(code) = function_code(image, func, "") else {
+      return false;
+   };
+   let lines = phoenix_hook::x86::disasm(code, func, 16);
+   let slot = |reg: &str, before: usize| {
+      lines
+         .iter()
+         .filter(|line| line.addr < before)
+         .rev()
+         .find_map(|line| {
+            let operand = line.text.strip_prefix(&format!("lea {reg},"))?;
+            // Win64 frames address locals from `rbp`.
+            signed_slot(operand, "rsp").or_else(|| signed_slot(operand, "rbp"))
+         })
+   };
+   let into = slot(arg0, calls[0].0);
+   into.is_some()
+      && into == slot(arg1, calls[1].0)
+      && lines
+         .iter()
+         .take_while(|line| line.addr < calls[0].0)
+         .all(|line| written(line) != Some(arg1))
+}
+
 /// A bundled icon every build so far draws with `svg().path(..)`, which the
 /// SVG builders and the asset loader are found from.
 const BUNDLED_SVG: &[u8] = b"features_ui/platform-spotify.svg";
 
 /// GPUI's `Svg` element builders.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SvgBuilders {
    /// `svg()`: `(sret, &caller_location) -> Svg`.
    pub new:       usize,
@@ -2820,19 +2511,23 @@ pub fn asset_load(image: &Image<'_>) -> Found<usize> {
    one("asset loader", &loaders)
 }
 
+/// GPUI's renderer `draw(&mut self, scene: &Scene)`.
+///
 /// The `jne rel32` that leaves the composer's Nitro gift button out.
 ///
 /// The composer fills an `Option` for the button: its block, after the
 /// `gift-button.wrap` id, stores `Some` (`mov qword [rax - 8], 1`) and jumps
-/// past the `None` store, `and qword [rsp + disp32], 0`. The first `jne` to
+/// past the `None` store, `and qword [rsp|rbp + disp32], 0`. The first `jne` to
 /// just before that store skips the button. Rewriting its two opcode bytes as
 /// `nop; jmp` keeps the displacement, and the locator checks both bytes share
 /// a word so the rewrite is one atomic store.
 pub fn composer_gift(image: &Image<'_>) -> Found<usize> {
    const SOME_THEN_JMP: [u8; 9] = [0x48, 0xC7, 0x40, 0xF8, 0x01, 0x00, 0x00, 0x00, 0xE9];
-   const NONE_STORE: [u8; 4] = [0x48, 0x83, 0xA4, 0x24];
+   const NONE_STORES: [&[u8]; 2] = [&[0x48, 0x83, 0xA4, 0x24], &[0x48, 0x83, 0xA5]];
 
-   let ids = literal(image, b"gift-button.wrap")
+   // Windows build gb71ec80 pools the id without a NUL, so `literal` misses it.
+   let ids = image
+      .find_bytes(b"gift-button.wrap")
       .into_iter()
       .flat_map(|text| lea_refs(image, text))
       .collect::<Vec<_>>();
@@ -2847,15 +2542,17 @@ pub fn composer_gift(image: &Image<'_>) -> Found<usize> {
       .ok_or("gift button stores no Some")?;
    let after = rel32_target(image, id + some + SOME_THEN_JMP.len())
       .ok_or("gift button jump does not decode")?;
-   let none = after.checked_sub(9).ok_or("gift button jumps to 0")?;
-   match image.read(none, 9) {
-      Some(store) if store.starts_with(&NONE_STORE) && store[8] == 0 => {},
-      _ => {
-         return Err(format!(
-            "gift button jumps to {after:#x}, after no None store"
-         ));
-      },
-   }
+   let none = NONE_STORES
+      .into_iter()
+      .find_map(|prefix| {
+         let len = prefix.len() + 5;
+         let store = after.checked_sub(len)?;
+         image
+            .read(store, len)
+            .filter(|bytes| bytes.starts_with(prefix) && bytes[len - 1] == 0)
+            .map(|_| store)
+      })
+      .ok_or_else(|| format!("gift button jumps to {after:#x}, after no None store"))?;
    let code = none
       .checked_sub(start)
       .and_then(|len| image.read(start, len))
@@ -2871,126 +2568,9 @@ pub fn composer_gift(image: &Image<'_>) -> Found<usize> {
       .ok_or_else(|| format!("no jne skips the gift button before {none:#x}"))
 }
 
-/// `Store::delete_message`, the client's optimistic delete. It shares the map
-/// and index deletes with the `MESSAGE_DELETE` handler and takes a lock.
-pub fn optimistic_delete(image: &Image<'_>, message_delete: usize) -> Found<usize> {
-   let (del_start, del_end) = image
-      .function_bounds(message_delete)
-      .ok_or("MESSAGE_DELETE handler has no unwind entry")?;
-   let del_callees = callees(image, del_start, del_end)
-      .into_iter()
-      .collect::<HashSet<_>>();
-   let mut parents: HashMap<usize, HashSet<usize>> = HashMap::new();
-   for (site, callee) in call_sites(image, |callee| del_callees.contains(&callee)) {
-      if let Some((parent, _)) = image.function_bounds(site) {
-         parents.entry(callee).or_default().insert(parent);
-      }
-   }
-   let mut found = Vec::new();
-   for parents in parents.values() {
-      if parents.len() != 2 || !parents.contains(&del_start) {
-         continue;
-      }
-      let Some(&other) = parents.iter().find(|&&parent| parent != del_start) else {
-         continue;
-      };
-      if found.contains(&other) || !prologues(image).frame.at(image, other) {
-         continue;
-      }
-      // `lock cmpxchg [..], r64` taking the store's write lock, inline or, in
-      // ELF builds, in the first function the head calls.
-      let cmpxchg = |at: usize| {
-         image.read(at, 0x80).is_some_and(|head| {
-            head
-               .windows(4)
-               .any(|w| w[0] == 0xF0 && w[1] & 0xF8 == 0x48 && w[2..] == [0x0F, 0xB1])
-         })
-      };
-      let locks = cmpxchg(other)
-         || calls_in(image, other, 0x40)
-            .first()
-            .is_some_and(|&(_, lock)| cmpxchg(lock));
-      let Some((start, end)) = image.function_bounds(other) else {
-         continue;
-      };
-      // 6 shared callees on the builds seen, at most 2 for unrelated callers.
-      let shared = callees(image, start, end)
-         .into_iter()
-         .filter(|callee| del_callees.contains(callee))
-         .count();
-      if locks && shared >= 4 {
-         found.push(other);
-      }
-   }
-   one("optimistic delete", &found)
-}
-
-/// `flag_override` in `StoreState`, from the inlined
-/// `(user.flags | flag_override) & 1`:
-///
-/// ```text
-/// cmp dword ptr [base + tag], 1    ; (41) 83 B8..BF <tag> 01
-/// jne +0x0e
-/// mov r64, qword ptr [base + value] ; 48..4F 8B <modrm> <value>
-/// cmp reg2, 1; je +9; jmp +0xe; xor r32, r32; cmp reg2, 1; jne +7
-/// or r64, qword ptr [base + flags]  ; 48..4F 0B <modrm> <flags>
-/// ```
-///
-/// The Linux build reads it off `r15`, behind REX prefixes, and lays
-/// `StoreState` out differently, so the base register is decoded with them.
-/// Reads off `&RwLock<StoreState>` sit 0x10 bytes higher, behind the lock, so
-/// the lower pair is the one gateway handlers see.
-pub fn staff(image: &Image<'_>) -> Found<StaffField> {
-   const CHECK: Pattern = Pattern::new(
-      "83 ?? ?? ?? ?? ?? 01 75 0E ?? 8B ?? ?? ?? ?? ?? 83 ?? 01 74 09 EB 0E 31 ?? 83 ?? 01 75 07 \
-       ?? 0B ?? ?? ?? ?? ??",
-   );
-   const LOCK_HEADER: usize = 0x10;
-   // `[base + disp32]` with no SIB byte, as `base` with REX.B folded in.
-   let base = |rex: u8, modrm: u8| {
-      (modrm >> 6 == 0b10 && modrm & 7 != 4).then_some(modrm & 7 | (rex & 1) << 3)
-   };
-   let rex_w = |byte: u8| (0x48..=0x4F).contains(&byte).then_some(byte);
-   let mut found = image
-      .scan(CHECK)
-      .into_iter()
-      .filter_map(|at| {
-         let bytes = image.read(at, 37)?;
-         let cmp_rex = match at.checked_sub(1).and_then(|before| image.read(before, 1)) {
-            Some([0x41]) => 0x41,
-            _ => 0x40,
-         };
-         let cmp = (bytes[1] & 0x38 == 0x38).then(|| base(cmp_rex, bytes[1]))??;
-         let mov = base(rex_w(bytes[9])?, bytes[11])?;
-         let or = base(rex_w(bytes[30])?, bytes[32])?;
-         if cmp != mov || mov != or {
-            return None;
-         }
-         let (tag, value) = (imm32(image, at + 2)?, imm32(image, at + 12)?);
-         (value == tag + 8).then_some(StaffField { tag, value })
-      })
-      .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   match found[..] {
-      [only] => Ok(only),
-      [direct, locked]
-         if locked.tag == direct.tag + LOCK_HEADER
-            && locked.value == direct.value + LOCK_HEADER =>
-      {
-         Ok(direct)
-      },
-      _ => {
-         Err(format!(
-            "staff flag reads disagree ({} variants)",
-            found.len()
-         ))
-      },
-   }
-}
-
 /// `MessageContextMenu` builder and native `MenuItem` helpers for injecting
 /// `phoenix.ui.addMessageAction` entries into right-click and `...` menus.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct MessageContextMenu {
    pub build_fn:          usize,
    pub msg_ptr_offset:    usize,
@@ -3005,7 +2585,7 @@ pub struct MessageContextMenu {
 }
 
 /// `MenuItem` and its `Action` variant.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct MenuLayout {
    pub size:         usize,
    /// `MenuItemProps` inside `MenuItem::Action`.
@@ -3292,6 +2872,7 @@ fn string_leas(image: &Image<'_>, needles: &[&[u8]]) -> HashMap<usize, Vec<usize
 /// builders, `Vec<AnyElement>::push`, `Div::id` (required for mouse-wheel
 /// scrolling), GPUI's `WM_USER+5` force-redraw validation-number offset, and
 /// the backdrop's click-outside wiring.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Modal {
    pub overlay_render:           usize,
    pub vec_push_any:             usize,
@@ -3300,13 +2881,12 @@ pub struct Modal {
    pub modal_child_div:          usize,
    pub modal_footer_button:      usize,
    pub div_id:                   usize,
-   pub window_validation_offset: usize,
    pub dismiss:                  Dismiss,
    pub layout:                   ModalLayout,
 }
 
 /// `mana_html::hosted::modal::Modal`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ModalLayout {
    pub size:     usize,
    /// `Vec<AnyElement>` of body children and of footer buttons.
@@ -3326,7 +2906,7 @@ pub struct ModalLayout {
 /// `Interactivity::on_mouse_down` pushes a `Box<dyn Fn(&MouseDownEvent,
 /// DispatchPhase, &Hitbox, &mut Window, &mut App)>`, whose wrapper checks
 /// `Hitbox::is_hovered` and calls `cx.stop_propagation()`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Dismiss {
    /// `Interactivity` offset of the mouse-down listener `Vec`.
    pub mouse_down_listeners: usize,
@@ -3465,14 +3045,14 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
    // `Div::id` is the first call after `lea` of `"game-server-shop-carousel"`,
    // checking `ElementId::None` in `Interactivity` (`cmp byte ptr [rcx +
    // disp32], 0xff`).
-   let carousel = one(
-      "game-server-shop-carousel",
-      &image.find_bytes(b"game-server-shop-carousel"),
-   )?;
-   // `Div::id(div, id)` takes the id string as its third argument.
+   // `Div::id(div, id)` takes the id string as its third argument. The
+   // string has more than one copy (two on 1.0.9269), and only one of them
+   // is loaded there.
    let abi = Abi::of(image);
-   let carousel_leas: Vec<usize> = leas_of(carousel)
+   let carousel_leas: Vec<usize> = image
+      .find_bytes(b"game-server-shop-carousel")
       .into_iter()
+      .flat_map(leas_of)
       .filter(|&lea| image.read(lea, 3) == Some(&lea_rip(abi.arg(2))[..]))
       .collect();
    let carousel_lea = one("game-server-shop-carousel load", &carousel_leas)?;
@@ -3489,11 +3069,6 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
       return Err("Div::id element_id offset check failed".to_owned());
    }
 
-   let window_validation_offset = match abi {
-      Abi::Win64 => window_validation(image)?,
-      Abi::SysV => 0,
-   };
-
    Ok(Modal {
       overlay_render,
       vec_push_any,
@@ -3502,7 +3077,6 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
       modal_child_div,
       modal_footer_button,
       div_id,
-      window_validation_offset,
       dismiss: backdrop_dismiss(image, overlay_render, overlay_end, div)?,
       layout: ModalLayout {
          size: modal_size,
@@ -3515,77 +3089,56 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
    })
 }
 
-/// GPUI's Wayland frame scheduling, which [`wayland_frame`] locates.
-///
-/// Each `WaylandWindow` is `{state, callbacks, status, ping, requested}`:
-/// `status` an `Rc<Cell<u8>>` (7 idle, 5 requested, 1 in flight, 2 again),
-/// `ping` the calloop `Ping` whose callback calls [`Self::frame`] on every
-/// requested window, and `requested` an `Rc<Cell<Option<Instant>>>`.
-#[derive(Debug, Clone, Copy)]
-pub struct WaylandFrame {
-   /// `WaylandWindowStatePtr::frame(&window, requested, force)`, which hands
-   /// the window's `request_frame` callback `state + force_render` as its
-   /// `force_render`.
-   pub frame:        usize,
-   pub force_render: usize,
-   /// calloop's `Ping::ping(&ping)`, safe from any thread.
-   pub ping:         usize,
+/// The branch that skips looking up `vapostproc` for a clip pipeline, and the
+/// bytes that make it unconditional.
+#[derive(Clone, Copy, Debug)]
+pub struct VaScalerSkip {
+   pub at:    usize,
+   /// The first `len` bytes are written.
+   pub patch: [u8; 4],
+   pub len:   usize,
 }
 
-/// Locates [`WaylandFrame`] from `frame`'s start and the `request_frame` that
-/// moves `status` from idle to requested and pings, on System V builds.
+/// The `jne` before the `vapostproc` lookup that jumps where a failed lookup
+/// goes.
 ///
-/// `frame` loads `force_render` with the first `movzx r8d, byte [state +
-/// disp32]`, whose state register changed from r13 to r12 after build 2233.
-pub fn wayland_frame(image: &Image<'_>) -> Found<WaylandFrame> {
-   const FRAME: Pattern = Pattern::new(
-      "55 41 57 41 56 41 55 41 54 53 48 81 EC ?? ?? ?? ?? 48 8B 6F 10 C6 45 10 01 4C 8B",
-   );
-   /// `status` at +0x10, idle 7 to requested 5, `requested` at +0x20 set to
-   /// `Instant::now()`, then a tail call to `Ping::ping(&self.ping)` at +0x18.
-   const REQUEST: Pattern = Pattern::new(
-      "48 8B 47 10 0F B6 48 10 83 F9 07 74 ?? 83 F9 01 75 ?? C6 40 10 02 48 83 C4 08 5B 41 5E C3 \
-       C6 40 10 05 4C 8B 77 20 48 89 FB FF 15 ?? ?? ?? ?? 49 89 46 10 41 89 56 18 48 83 C3 18 48 \
-       89 DF 48 83 C4 08 5B 41 5E FF 25",
-   );
-   const REQUEST_LEN: usize = 71;
-   let frame = one("Wayland frame", &image.scan(FRAME))?;
-   let force_render = image
-      .read(frame, 0x80)
-      .and_then(|code| {
-         phoenix_hook::x86::disasm(code, frame, 24)
-            .into_iter()
-            .find(|line| line.text.starts_with("movzx r8d,byte ptr ["))
-      })
-      .and_then(|line| imm32(image, line.addr + line.len - 4))
-      .ok_or("Wayland frame force_render did not decode")?;
-   let request = one("Wayland request_frame", &image.scan(REQUEST))?;
-   let ping = rel32_target(image, request + REQUEST_LEN)
-      .and_then(|slot| image.read_usize(slot))
-      .filter(|&ping| image.is_code(ping))
-      .ok_or("Wayland request_frame ping did not decode")?;
-   Ok(WaylandFrame {
-      frame,
-      force_render,
-      ping,
-   })
-}
-
-/// GPUI's `Zed::Window` `WndProc` checks `wParam == *(rc + disp32)` for
-/// `WM_USER+5` (`0x405`, `WM_GPUI_FORCE_UPDATE_WINDOW`), a Win32 message.
-fn window_validation(image: &Image<'_>) -> Found<usize> {
-   const VALIDATION_PAT: Pattern = Pattern::new(
-      "8D 83 FF FB FF FF 83 F8 13 0F 87 ?? ?? ?? ?? B9 ?? ?? ?? ?? 0F A3 C1 0F 83 ?? ?? ?? ?? 4C \
-       3B B2",
-   );
-   let val_hit = one("GPUI window validation check", &image.scan(VALIDATION_PAT))?;
-   let offset = imm32(image, val_hit + 32).ok_or("GPUI window validation offset did not decode")?;
-   if !(0x400..=0x4000).contains(&offset) {
-      return Err(format!(
-         "GPUI window validation offset out of range ({offset:#x})"
-      ));
+/// With Mesa's radeonsi, `vapostproc` fails every frame after the first with
+/// `vaBeginPicture: invalid VASurfaceID` (build 2233), freezing the clip.
+pub fn va_scaler_lookup(image: &Image<'_>) -> Found<VaScalerSkip> {
+   if Abi::of(image) != Abi::SysV {
+      return Err("the VA scaler lookup is decoded on Linux builds only".to_owned());
    }
-   Ok(offset)
+   let skips = image
+      .find_bytes(b"\0vapostproc\0")
+      .into_iter()
+      .flat_map(|text| lea_refs(image, text + 1))
+      .filter_map(|lea| {
+         let (start, end) = image.function_bounds(lea)?;
+         let lines = phoenix_hook::x86::disasm(image.read(start, end - start)?, start, usize::MAX);
+         let at = lines.iter().position(|line| line.addr == lea)?;
+         let skip = lines[at.saturating_sub(4)..at]
+            .iter()
+            .rfind(|line| line.text.starts_with("jne "))?;
+         let fails = lines[at..lines.len().min(at + 6)]
+            .iter()
+            .find(|line| line.text.starts_with("je "))?;
+         if skip.target.is_none() || skip.target != fails.target {
+            return None;
+         }
+         // `jne rel8` becomes `jmp rel8`, `jne rel32` a `nop` and `jmp rel32`.
+         let (patch, len) = match image.read(skip.addr, 2)? {
+            [0x75, _] => ([0xEB, 0, 0, 0], 1),
+            [0x0F, 0x85] => ([0x90, 0xE9, 0, 0], 2),
+            _ => return None,
+         };
+         Some(VaScalerSkip {
+            at: skip.addr,
+            patch,
+            len,
+         })
+      })
+      .collect::<Vec<_>>();
+   one("VA scaler lookup", &skips)
 }
 
 /// The best of `ranked` (`(count, value)`, sorted down) if it beats the
@@ -3867,6 +3420,7 @@ fn on_mouse_down_shape(
 
 /// Native Mana/GPUI `FieldState`, `TextInput`, and `TextArea` bindings for
 /// in-app URL entry and plugin code editing.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct TextFields {
    pub cx_new_single:       usize,
    pub cx_new_multiline:    usize,
@@ -3886,7 +3440,7 @@ pub struct TextFields {
 
 /// Mana `FieldState`, the hosted `TextInput` and `TextArea` built on it, and
 /// the GPUI handles they go through.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct FieldLayout {
    pub text_input_size:   usize,
    pub text_input_entity: usize,
@@ -4100,12 +3654,9 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
 
    // Set C: every function referencing any copy of the `RichTextState` "read"
    // panic string (may appear in multiple CGUs).
-   // COFF merges the panic's verb into the type name's literal, ELF loads the
-   // bare name.
-   let read_panic = match abi {
-      Abi::Win64 => READ_PANIC,
-      Abi::SysV => &READ_PANIC[b"read".len()..],
-   };
+   // The panic passes the verb and the type name as two pointers. COFF shares
+   // the verb with any literal starting "read", so only the name marks C.
+   let read_panic = &READ_PANIC[b"read".len()..];
    let leas = string_leas(image, &[read_panic, TEXT_INPUT_TYPE, TEXT_AREA_TYPE]);
    let read_panics = image.find_bytes(read_panic);
    if read_panics.is_empty() {
@@ -4266,10 +3817,19 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
    };
    // ELF can keep two copies of `set_value` from different codegen units,
    // one with its drops outlined, each calling its own `Arc<str>::drop_slow`.
-   let resolved = set_value_hits
+   let (resolved, failed): (Vec<_>, Vec<_>) = set_value_hits
       .iter()
-      .map(|&(func, calls)| Ok((func, set_value_callees(calls)?)))
-      .collect::<Found<Vec<(usize, (usize, bool, usize))>>>()?;
+      .map(|&(func, calls)| set_value_callees(calls).map(|found| (func, found)))
+      .partition(Result::is_ok);
+   let resolved = resolved
+      .into_iter()
+      .filter_map(Result::ok)
+      .collect::<Vec<(usize, (usize, bool, usize))>>();
+   if resolved.is_empty()
+      && let Some(Err(err)) = failed.into_iter().next()
+   {
+      return Err(err);
+   }
    let Some(&(set_value, (arc_drop_slow, _, update_entity_dyn))) = resolved
       .iter()
       .find(|(_, (_, inline, _))| *inline)
@@ -4454,142 +4014,260 @@ pub fn settings_layer(image: &Image<'_>) -> Found<usize> {
    Ok(func)
 }
 
-/// The `tracing::Callsite` static naming `"media_fetch"` /
-/// `"libdiscord_media::fetch"`, the same data on every platform.
-pub(crate) fn media_fetch_callsite(image: &Image<'_>) -> Found<usize> {
-   let name = one(
-      "media_fetch tracing name",
-      &image.find_bytes(b"media_fetchlibdiscord_media::fetch"),
-   )?;
-   let target = name + 11;
-   let name_bytes = name.to_le_bytes();
+/// Decoded layout of `mana_gpui::components::motion::effects::ScaleFade` and
+/// its `ElementId` field.
+#[derive(Debug, Clone, Copy)]
+pub struct ScaleFadeLayout {
+   pub size:               usize,
+   pub child:              usize,
+   pub opacity_range:      usize,
+   pub label_none:         usize,
+   pub element_id:         usize,
+   pub element_id_tag_off: usize,
+   pub element_id_tag:     u8,
+   pub element_id_key:     usize,
+   pub element_id_str:     usize,
+   pub progress:           usize,
+   pub scale_from:         usize,
+   pub origin:             usize,
+   pub fade:               usize,
+}
 
-   let mut callsites = Vec::new();
-   for seg in image.segments.iter().filter(|s| !s.executable) {
-      let mut pos = 0;
-      while pos + 8 <= seg.bytes.len() {
-         let Some(rel) = seg.bytes[pos..]
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .position(|chunk| *chunk == name_bytes)
-         else {
-            break;
-         };
-         let off = pos + rel * 8;
-         let slot = seg.addr + off;
-         if image.read_usize(slot + 8) == Some(11)
-            && image.read_usize(slot + 0x10) == Some(target)
-            && image.read_usize(slot + 0x18) == Some(23)
-            && let Some(callsite) = image.read_usize(slot + 0x30)
-         {
-            callsites.push(callsite);
+/// Discord's `ScaleFade::into_any_element`, its `Location` static, and its
+/// decoded struct layout.
+#[derive(Debug, Clone, Copy)]
+pub struct ScaleFade {
+   pub into_any:   usize,
+   /// `None` where `into_any` takes no `Location` (Linux arm64).
+   pub caller_loc: Option<usize>,
+   pub layout:     ScaleFadeLayout,
+}
+
+pub(crate) fn validate_scale_fade_layout(layout: ScaleFadeLayout) -> Found<ScaleFadeLayout> {
+   const ELEMENT_ID_SIZE: usize = 0x28;
+   if !(0x40..=layout::SCALE_FADE_CAP).contains(&layout.size) {
+      return Err(format!("ScaleFade size {:#x} out of bounds", layout.size));
+   }
+   let check_spans = |what: &str, cap: usize, spans: &[(usize, usize)]| -> Found<()> {
+      for (i, &(off, len)) in spans.iter().enumerate() {
+         let end = off
+            .checked_add(len)
+            .filter(|&end| end <= cap)
+            .ok_or_else(|| format!("{what} field +{off:#x}..+{len:#x} exceeds {cap:#x}"))?;
+         for &(other_off, other_len) in &spans[i + 1..] {
+            let other_end = other_off.saturating_add(other_len);
+            if off < other_end && other_off < end {
+               return Err(format!(
+                  "{what} fields +{off:#x} and +{other_off:#x} overlap"
+               ));
+            }
          }
-         pos = off + 8;
+      }
+      Ok(())
+   };
+   check_spans("ElementId", ELEMENT_ID_SIZE, &[
+      (layout.element_id_tag_off, 1),
+      (layout.element_id_key, 8),
+      (layout.element_id_str, 24),
+   ])?;
+   check_spans("ScaleFade", layout.size, &[
+      (layout.child, layout::ANY_ELEMENT),
+      (layout.opacity_range, 8),
+      (layout.label_none, 1),
+      (layout.element_id, ELEMENT_ID_SIZE),
+      (layout.progress, 4),
+      (layout.scale_from, 4),
+      (layout.origin, 4),
+      (layout.fade, 1),
+   ])?;
+   Ok(layout)
+}
+
+/// Shared call-graph search for [`animation_frame`] and
+/// [`crate::macos::animation_frame`]: runs bounded BFS from `"modal-layer-scrim"`
+/// callees to the 12-byte closure scheduler (`on_next_frame_notify`), then picks
+/// the unique short caller whose targets are a subset of the spring tick's.
+pub(crate) fn find_animation_frame(
+   roots: Vec<usize>,
+   func_targets: impl Fn(usize) -> Vec<usize>,
+   is_notify: impl Fn(usize) -> bool,
+   callers_of: impl Fn(usize) -> Vec<usize>,
+   is_short: impl Fn(usize) -> bool,
+) -> Found<usize> {
+   let mut visited = HashSet::new();
+   let mut queue = std::collections::VecDeque::new();
+   for root in roots {
+      if visited.insert(root) {
+         queue.push_back((root, 0usize));
       }
    }
-   one("media_fetch callsite", &callsites)
-}
-
-/// Locates `libdiscord_media::fetch` via its `tracing::Metadata` callsite.
-///
-/// The callsite static names `"media_fetch"` / `"libdiscord_media::fetch"`,
-/// and the desktop runtime hooks the function to unwrap custom badge icon
-/// URLs (`/badge-icons/phx_u_<hex>`).
-pub fn media_fetch(image: &Image<'_>) -> Found<usize> {
-   let callsite = media_fetch_callsite(image)?;
-   let mut funcs: Vec<usize> = lea_refs(image, callsite)
-      .into_iter()
-      .filter_map(|site| Some(image.function_bounds(site)?.0))
-      .collect();
-   funcs.sort_unstable();
-   funcs.dedup();
-   let func = one("libdiscord_media::fetch", &funcs)?;
-   if !prologues(image).media_fetch.at(image, func) {
-      return Err("libdiscord_media::fetch prologue changed".to_owned());
+   let mut edges = Vec::new();
+   while let Some((func, depth)) = queue.pop_front() {
+      if depth >= 4 || visited.len() > 96 {
+         continue;
+      }
+      for target in func_targets(func) {
+         if is_notify(target) {
+            edges.push((func, target));
+            continue;
+         }
+         if visited.insert(target) {
+            queue.push_back((target, depth + 1));
+         }
+      }
    }
-   Ok(func)
-}
-
-/// `serde_json::to_value::<Message>`, which Phoenix runs to store a message,
-/// and `drop_in_place::<serde_json::Value>`, which frees what it returns.
-#[derive(Clone, Copy, Debug)]
-pub struct MessageJson {
-   /// `fn(out: *mut Result<Value, Error>, message: *const Message)`.
-   pub to_value:   usize,
-   /// `fn(value: *mut Value)`.
-   pub drop_value: usize,
-}
-
-/// Locates [`MessageJson`].
-///
-/// `to_value` is the one function that loads `"mention_everyone"` whose first
-/// string is the struct name `Message` and whose next are the fields `id`,
-/// `channel_id` and `guild_id`, with a `type` key and no `kind` (another
-/// `Message` model's). The drop glue reads `Value`'s tag from the niche in its
-/// first word (`5` for an object), and drops an object's index table of
-/// 8-byte slots aligned to 16; every copy of it is the same function.
-pub fn message_json(image: &Image<'_>) -> Found<MessageJson> {
-   const DECODE: Pattern = Pattern::new(
-      "48 8B ?? 48 B9 00 00 00 00 00 00 00 80 48 31 C1 48 85 C0 B8 05 00 00 00 48 0F 48 C1 48 83 \
-       F8 03",
-   );
-   let leas = lea_index(image);
-   let mut funcs: Vec<(usize, usize)> = image
-      .find_bytes(b"mention_everyone")
-      .into_iter()
-      .flat_map(|name| leas.sites(name))
-      .filter_map(|site| image.function_bounds(site))
+   edges.sort_unstable();
+   edges.dedup();
+   let mut notify_fns: Vec<usize> = edges.iter().map(|&(_, n)| n).collect();
+   notify_fns.sort_unstable();
+   notify_fns.dedup();
+   let notify_fn = one("on_next_frame_notify", &notify_fns)?;
+   let parent_set: HashSet<usize> = edges
+      .iter()
+      .filter(|&&(_, n)| n == notify_fn)
+      .map(|&(parent, _)| parent)
       .collect();
-   funcs.sort_unstable();
-   funcs.dedup();
-   let starts = |s: &[u8], prefix: &[u8]| s.starts_with(prefix);
-   let found: Vec<usize> = funcs
+   let parent_callees: HashSet<usize> = parent_set
+      .iter()
+      .flat_map(|&parent| func_targets(parent))
+      .collect();
+
+   let candidates: Vec<usize> = callers_of(notify_fn)
       .into_iter()
-      .filter(|&(start, end)| {
-         let Some(code) = image.read(start, end - start) else {
-            return false;
-         };
-         let strings: Vec<&[u8]> = rip_leas(code, start)
-            .filter_map(|(_, target)| image.read(target, 16))
-            .collect();
-         let [first, id, channel, guild, ..] = strings.as_slice() else {
-            return false;
-         };
-         starts(first, b"Message")
-            && starts(id, b"id")
-            && starts(channel, b"channel_id")
-            && starts(guild, b"guild_id")
-            && strings.iter().any(|s| starts(s, b"type"))
-            && !strings.iter().any(|s| starts(s, b"kind"))
+      .filter(|caller| !parent_set.contains(caller) && is_short(*caller))
+      .filter(|&caller| {
+         let targets = func_targets(caller);
+         (3..=5).contains(&targets.len())
+            && targets.contains(&notify_fn)
+            && targets.iter().all(|t| parent_callees.contains(t))
       })
-      .map(|(start, _)| start)
       .collect();
-   let to_value = one("Message to_value", &found)?;
+   one("animation_frame", &candidates)
+}
 
-   let table_drop: &[u8] = match Abi::of(image) {
-      Abi::Win64 => &[0x41, 0xB8, 8, 0, 0, 0, 0x41, 0xB9, 0x10, 0, 0, 0],
-      Abi::SysV => &[0xBA, 8, 0, 0, 0, 0xB9, 0x10, 0, 0, 0],
+fn x86_callers(image: &Image<'_>, target: usize) -> Vec<usize> {
+   let mut callers: Vec<usize> = image
+      .rip_refs(target..target + 1)
+      .into_iter()
+      .filter(|&(field, _)| {
+         field
+            .checked_sub(1)
+            .and_then(|op| image.read(op, 1))
+            .is_some_and(|b| matches!(b, [0xE8 | 0xE9]))
+      })
+      .filter_map(|(field, _)| Some(image.function_bounds(field)?.0))
+      .collect();
+   for slot in image.pointers_to(target) {
+      for (field, _) in image.rip_refs(slot..slot + 1) {
+         if field
+            .checked_sub(2)
+            .and_then(|op| image.read(op, 2))
+            .is_some_and(|b| matches!(b, [0xFF, 0x15 | 0x25]))
+            && let Some((func, _)) = image.function_bounds(field)
+         {
+            callers.push(func);
+         }
+      }
+   }
+   callers.sort_unstable();
+   callers.dedup();
+   callers
+}
+
+/// GPUI's per-view next-frame scheduler, `fn(window: *mut c_void, app: *mut
+/// c_void)`.
+pub fn animation_frame(image: &Image<'_>) -> Found<usize> {
+   let abi = Abi::of(image);
+   let scrim = one("modal-layer-scrim", &image.find_bytes(b"modal-layer-scrim"))?;
+   let mut roots = Vec::new();
+   for site in lea_refs(image, scrim) {
+      let Some(code) = image.read(site, 0xA0) else {
+         continue;
+      };
+      for idx in 0..code.len() {
+         if let Some((_, target)) = call_target(image, &code[idx..], site + idx)
+            && image.is_function(target)
+         {
+            roots.push(target);
+         }
+      }
+   }
+   roots.sort_unstable();
+   roots.dedup();
+
+   let func_targets = |func: usize| -> Vec<usize> {
+      let Some((start, end)) = image.function_bounds(func) else {
+         return Vec::new();
+      };
+      let mut out = callees(image, start, end);
+      if let Some(bytes) = image.read(start, end.saturating_sub(start)) {
+         for idx in 0..bytes.len() {
+            if let Some(target) = jump_target(image, &bytes[idx..], start + idx)
+               && target != func
+               && image.is_function(target)
+            {
+               out.push(target);
+            }
+         }
+      }
+      out.sort_unstable();
+      out.dedup();
+      out
    };
-   let drop_value = image
-      .scan(DECODE)
-      .into_iter()
-      .find_map(|hit| {
-         let start = image.function_containing(hit)?;
-         let tail = image.read(hit, 0xA0)?;
-         (hit - start < 0x30 && tail.windows(table_drop.len()).any(|w| w == table_drop))
-            .then_some(start)
-      })
-      .ok_or("serde_json::Value drop glue not found")?;
-   Ok(MessageJson {
-      to_value,
-      drop_value,
-   })
+
+   let sizes = imm_loads(abi.arg(0), 12);
+   let aligns = imm_loads(abi.arg(1), 4);
+   let is_notify = |func: usize| -> bool {
+      let Some((start, end)) = image.function_bounds(func) else {
+         return false;
+      };
+      let len = end.saturating_sub(start);
+      let Some(bytes) = (80..=640)
+         .contains(&len)
+         .then(|| image.read(start, len))
+         .flatten()
+      else {
+         return false;
+      };
+      let near = |a: &[Vec<u8>], b: &[Vec<u8>]| {
+         (0..bytes.len()).any(|at| {
+            let Some(rest) = bytes.get(at..) else {
+               return false;
+            };
+            a.iter().any(|pa| {
+               rest.starts_with(pa)
+                  && rest
+                     .get(pa.len()..(pa.len() + 12).min(rest.len()))
+                     .is_some_and(|win| {
+                        (0..win.len()).any(|off| b.iter().any(|pb| win[off..].starts_with(pb)))
+                     })
+            })
+         })
+      };
+      if !near(&sizes, &aligns) && !near(&aligns, &sizes) {
+         return false;
+      }
+      phoenix_hook::x86::disasm(bytes, start, usize::MAX)
+         .iter()
+         .any(|line| line.text.starts_with("call qword ptr [") || line.text.starts_with("call r"))
+   };
+
+   find_animation_frame(
+      roots,
+      func_targets,
+      is_notify,
+      |notify_fn| x86_callers(image, notify_fn),
+      |func| {
+         image
+            .function_bounds(func)
+            .is_some_and(|(start, end)| end.saturating_sub(start) <= 260)
+      },
+   )
 }
 
 /// Each `lea r64, [rip + disp32]` in `code` mapped at `addr`, as (instruction,
 /// target).
-fn rip_leas(code: &[u8], addr: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+pub(crate) fn rip_leas(code: &[u8], addr: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
    memchr::memchr_iter(0x8D, code).filter_map(move |pos| {
       let rex = *code.get(pos.checked_sub(1)?)?;
       let modrm = *code.get(pos + 1)?;
@@ -4607,44 +4285,24 @@ fn rip_leas(code: &[u8], addr: usize) -> impl Iterator<Item = (usize, usize)> + 
 /// Mana's icon names in id order: a `MenuItem`'s icon is the index of its
 /// name in this list.
 ///
-/// The icon table pairs each name with `icons/<Name>.svg`; the paths are read
-/// in a run from `icons/A.svg`, and the ids are their names sorted, which
-/// Discord's own menu icons (`Copy` 0x99, `Id` 0x15b, `Link` 0x177, `Trash`
-/// 0x280 on 2026-11 builds) confirm.
+/// The icon table pairs each name with `icons/<Name>.svg`, and the ids are
+/// the names sorted, which Discord's own menu icons (`Copy` 0x99, `Id` 0x15b,
+/// `Link` 0x177, `Trash` 0x280 on 2026-11 builds) confirm. Linux builds share
+/// 46 of the paths with other strings outside the table's run, so every path
+/// in the image counts.
 pub fn icon_names(image: &Image<'_>) -> Found<Vec<String>> {
-   /// How far apart two paths in the table may sit, a name between them.
-   const GAP: usize = 128;
-   let start = image
-      .find_bytes_iter(b"icons/A.svg")
-      .next()
-      .ok_or("icon table not found")?;
-   let mut names = Vec::new();
-   let mut at = start;
-   while let Some(window) = image.read(at, GAP) {
-      let Some(path) = window.windows(6).position(|w| w == b"icons/") else {
-         break;
-      };
-      let Some(rest) = image.read(at + path + 6, GAP) else {
-         break;
-      };
-      let Some(end) = rest.windows(4).position(|w| w == b".svg") else {
-         break;
-      };
-      let Ok(name) = std::str::from_utf8(&rest[..end]) else {
-         break;
-      };
-      at += path + 6 + end + 4;
-      // `Name.secondary.svg` is a second layer of `Name`, with no id.
-      if name.contains('.') {
-         continue;
-      }
-      if !name.bytes().all(|byte| byte.is_ascii_alphanumeric())
-         || (name == "A" && !names.is_empty())
-      {
-         break;
-      }
-      names.push(name.to_owned());
-   }
+   /// The longest name read.
+   const NAME: usize = 128;
+   let mut names = image
+      .find_bytes_iter(b"icons/")
+      .filter_map(|at| {
+         let rest = image.read(at + 6, NAME)?;
+         let end = rest.iter().position(|byte| !byte.is_ascii_alphanumeric())?;
+         // `Name.secondary.svg` is a second layer of `Name`, with no id.
+         (end > 0 && rest[end..].starts_with(b".svg"))
+            .then(|| String::from_utf8_lossy(&rest[..end]).into_owned())
+      })
+      .collect::<Vec<_>>();
    names.sort_unstable();
    names.dedup();
    let has = |name: &str| {

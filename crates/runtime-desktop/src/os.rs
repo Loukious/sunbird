@@ -8,7 +8,7 @@ use phoenix_hook::image::Image;
 pub trait DesktopOs {
    /// Hooks what [`Self::force_redraw`] needs, from `prepare` before
    /// Discord's own code runs.
-   fn install(image: &Image<'static>);
+   fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>);
 
    /// Makes every visible GPUI window in this process render a frame soon,
    /// from any thread. `validation_offset` is where GPUI's Windows window
@@ -17,11 +17,8 @@ pub trait DesktopOs {
 
    /// The calling thread's id as the OS and debuggers show it.
    #[cfg_attr(
-      not(any(windows, target_os = "linux")),
-      expect(
-         dead_code,
-         reason = "phoenix.native.hook, its one reader, runs on Windows and Linux"
-      )
+      not(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), target_os = "macos")),
+      expect(dead_code, reason = "phoenix.native.hook, its one reader, has no arm64 Linux stub")
    )]
    fn current_thread_id() -> u32;
 
@@ -32,6 +29,12 @@ pub trait DesktopOs {
    /// Copies `len` bytes of this process's memory at `addr`, or the readable
    /// start of them. Unmapped memory gives `None` instead of a fault.
    fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>>;
+
+   /// The OS and its version, for `/debug`.
+   fn system() -> String;
+
+   /// Whether the primary mouse button is down right now, where the OS says.
+   fn primary_held() -> Option<bool>;
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -69,10 +72,31 @@ mod windows {
       fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
    }
 
+   #[repr(C)]
+   struct OsVersionInfo {
+      size:     u32,
+      major:    u32,
+      minor:    u32,
+      build:    u32,
+      platform: u32,
+      service:  [u16; 128],
+   }
+
+   #[link(name = "ntdll")]
+   unsafe extern "system" {
+      fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
+   }
+
+   #[link(name = "user32")]
+   unsafe extern "system" {
+      fn GetAsyncKeyState(key: i32) -> i16;
+      fn GetSystemMetrics(index: i32) -> i32;
+   }
+
    pub struct Windows;
 
    impl DesktopOs for Windows {
-      fn install(_image: &Image<'static>) {}
+      fn install(_image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {}
 
       fn force_redraw(validation_offset: usize) {
          let target = (std::process::id(), validation_offset);
@@ -91,6 +115,34 @@ mod windows {
 
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
          x86::read_memory(addr, len)
+      }
+
+      /// `RtlGetVersion`, which reports the real version where
+      /// `GetVersionEx` answers per the exe's manifest.
+      fn system() -> String {
+         let mut info = OsVersionInfo {
+            size:     u32::try_from(size_of::<OsVersionInfo>()).unwrap_or_default(),
+            major:    0,
+            minor:    0,
+            build:    0,
+            platform: 0,
+            service:  [0; 128],
+         };
+         // SAFETY: `info` is an `OSVERSIONINFOW` with its size filled in.
+         unsafe { RtlGetVersion(&raw mut info) };
+         format!("Windows {}.{}.{}", info.major, info.minor, info.build)
+      }
+
+      /// The physical button the primary one is, `VK_RBUTTON` when swapped.
+      /// `GetKeyState` would miss a release outside Discord's windows, which
+      /// never reaches its thread.
+      fn primary_held() -> Option<bool> {
+         const SM_SWAPBUTTON: i32 = 23;
+         // SAFETY: no preconditions.
+         let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+         // SAFETY: no preconditions.
+         let state = unsafe { GetAsyncKeyState(if swapped { 0x02 } else { 0x01 }) };
+         Some(state < 0)
       }
    }
 
@@ -145,13 +197,21 @@ mod windows {
 #[cfg(target_os = "linux")]
 mod linux {
    use std::{
+      ffi::{
+         CStr,
+         c_char,
+         c_void,
+      },
+      ptr::NonNull,
       sync::{
          Mutex,
          OnceLock,
          PoisonError,
          atomic::{
+            AtomicPtr,
             AtomicU8,
             AtomicU64,
+            AtomicUsize,
             Ordering,
          },
       },
@@ -159,6 +219,7 @@ mod linux {
    };
 
    use phoenix_hook::{
+      Inline,
       image::Image,
       x86,
    };
@@ -280,34 +341,309 @@ mod linux {
       unsafe { (frame.ping)(&raw const ping) };
    }
 
+   /// Builds clip pipelines without `vapostproc`, whose frames fail on some VA
+   /// drivers and freeze the clip.
+   fn skip_va_scaler(image: &Image<'static>) {
+      let skip = if crate::X86_CODE {
+         desktop::va_scaler_lookup(image)
+      } else {
+         phoenix_sigs::macos::va_scaler_lookup(image)
+      };
+      let skip = match skip {
+         Ok(skip) => skip,
+         Err(err) => {
+            log::warn!("desktop video: {err}, clips keep vapostproc");
+            return;
+         },
+      };
+      // SAFETY: rewrites one branch to its unconditional form, from `prepare`
+      // before Discord's threads run.
+      match unsafe { image.write_code(skip.at, &skip.patch[..skip.len]) } {
+         Ok(()) => log::info!("desktop video: skipping vapostproc @ {:#x}", skip.at),
+         Err(err) => log::warn!("desktop video: {err}"),
+      }
+   }
+
+   /// A Rust `&str` as Discord passes it.
+   #[repr(C)]
+   struct Str {
+      ptr: *const u8,
+      len: usize,
+   }
+
+   impl Str {
+      /// # Safety
+      ///
+      /// `self` is a live `&str`.
+      unsafe fn is(&self, text: &[u8]) -> bool {
+         // SAFETY: forwarded from the caller.
+         self.len == text.len() && unsafe { std::slice::from_raw_parts(self.ptr, self.len) } == text
+      }
+   }
+
+   /// `<[(&str, &str)]>::contains(table, &(plugin, element))`.
+   type ContainsFn = unsafe extern "C" fn(*const [Str; 2], usize, usize) -> bool;
+
+   static FALLBACK_TABLE: AtomicUsize = AtomicUsize::new(0);
+   static CONTAINS: OnceLock<ContainsFn> = OnceLock::new();
+
+   /// Adds `GStreamer`'s `avdec_h264` to the software decoders Linux playback
+   /// allows (`vp8dec`, `vp9dec`, `dav1ddec`), which only take H.264 when no
+   /// hardware decoder does. Linux arm64 builds pin no `OpenH264` binary, so
+   /// without it H.264 never plays on machines without a hardware decoder.
+   fn allow_avdec_h264(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let found = crate::located::get("locate::video_fallbacks", || {
+         phoenix_sigs::locate::video::video_fallbacks(ix)
+      });
+      let found = match found {
+         Ok(found) => found,
+         Err(err) => {
+            log::warn!("desktop video: {err}, avdec_h264 stays refused");
+            return;
+         },
+      };
+      FALLBACK_TABLE.store(found.table, Ordering::Release);
+      // SAFETY: from `prepare`, before Discord's threads run, so `CONTAINS` is
+      // set before the detour's first call; the detour keeps `contains`' ABI.
+      let Some(trampoline) = (unsafe {
+         crate::hook::<ContainsFn>(
+            image,
+            found.contains,
+            contains_detour as *const () as usize,
+            "desktop video",
+         )
+      }) else {
+         return;
+      };
+      let _ = CONTAINS.set(trampoline);
+      log::info!("desktop video: avdec_h264 allowed @ {:#x}", found.contains);
+   }
+
+   unsafe extern "C" fn contains_detour(key: *const [Str; 2], table: usize, len: usize) -> bool {
+      if table == FALLBACK_TABLE.load(Ordering::Acquire) {
+         // SAFETY: Discord passes a live `(&str, &str)`.
+         let [plugin, element] = unsafe { &*key };
+         // SAFETY: as above.
+         if unsafe { plugin.is(b"libav") && element.is(b"avdec_h264") } {
+            return true;
+         }
+      }
+      let Some(contains) = CONTAINS.get() else {
+         return false;
+      };
+      // SAFETY: the trampoline runs `contains` with Discord's own arguments.
+      unsafe { contains(key, table, len) }
+   }
+
+   /// `gst_caps_from_string(text)`.
+   type CapsFromStringFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+
+   static CAPS_FROM_STRING: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+   /// Lets the zero-copy video sink take frames in system memory as well, so
+   /// a stream only a software fallback decodes negotiates instead of
+   /// playbin skipping the decoder as incompatible with the sink. Hardware
+   /// decoders still take the DMA-BUF caps, which come first.
+   fn offer_system_frames() {
+      // SAFETY: a NUL-terminated name; Discord plays video through the same
+      // library, so this only loads it earlier.
+      let lib = unsafe { libc::dlopen(c"libgstreamer-1.0.so.0".as_ptr(), libc::RTLD_NOW) };
+      if lib.is_null() {
+         log::info!("desktop video: no libgstreamer, zero-copy caps stay");
+         return;
+      }
+      // SAFETY: a live handle and a NUL-terminated name.
+      let target = NonNull::new(unsafe { libc::dlsym(lib, c"gst_caps_from_string".as_ptr()) });
+      let detour = NonNull::new((caps_from_string_detour as *const ()).cast_mut().cast());
+      let (Some(target), Some(detour)) = (target, detour) else {
+         log::warn!("desktop video: libgstreamer has no gst_caps_from_string");
+         return;
+      };
+      // SAFETY: from `prepare`, before Discord's threads run; the detour has
+      // the target's C signature and reads the original from the slot sunhook
+      // fills before the jump.
+      match unsafe { Inline::attach_into(target, detour, &CAPS_FROM_STRING) } {
+         Ok(_) => log::info!("desktop video: zero-copy sink also takes system memory"),
+         Err(err) => log::warn!("desktop video: {err}"),
+      }
+   }
+
+   unsafe extern "C" fn caps_from_string_detour(text: *const c_char) -> *mut c_void {
+      const ZERO_COPY: &[u8] = b"video/x-raw(memory:DMABuf),format=DMA_DRM,";
+      const SYSTEM: &[u8] = b";video/x-raw,format=(string){NV12,I420}";
+      // SAFETY: sunhook stores the original before the jump goes in.
+      let original = unsafe {
+         std::mem::transmute::<*mut c_void, CapsFromStringFn>(
+            CAPS_FROM_STRING.load(Ordering::Acquire),
+         )
+      };
+      if !text.is_null() {
+         // SAFETY: GStreamer takes a NUL-terminated string.
+         let caps = unsafe { CStr::from_ptr(text) }.to_bytes();
+         if caps.starts_with(ZERO_COPY) {
+            let both = [caps, SYSTEM, b"\0"].concat();
+            // SAFETY: `both` is NUL-terminated and outlives the call, which
+            // copies what it parses.
+            return unsafe { original(both.as_ptr().cast()) };
+         }
+      }
+      // SAFETY: Discord's own argument.
+      unsafe { original(text) }
+   }
+
+   /// `Option<Rc<dyn PlatformDisplay>>`, `ptr` 0 for `None`.
+   #[repr(C)]
+   #[derive(Clone, Copy)]
+   struct DisplayRc {
+      ptr:    usize,
+      vtable: usize,
+   }
+
+   #[repr(C)]
+   struct DisplayVec {
+      cap: usize,
+      ptr: *const DisplayRc,
+      len: usize,
+   }
+
+   type PrimaryDisplayFn = unsafe extern "C" fn(*const u8) -> DisplayRc;
+   type DisplaysFn = unsafe extern "C" fn(*mut DisplayVec, *const u8);
+
+   struct PrimaryDisplay {
+      orig:     PrimaryDisplayFn,
+      displays: DisplaysFn,
+   }
+
+   static PRIMARY_DISPLAY: OnceLock<PrimaryDisplay> = OnceLock::new();
+   static FALLBACK_DISPLAY: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+
+   /// Wayland has no primary display, which leaves the overlay without one on
+   /// `KWin`, so fall back to the first display.
+   unsafe extern "C" fn primary_display_detour(platform: *const u8) -> DisplayRc {
+      let Some(hook) = PRIMARY_DISPLAY.get() else {
+         return DisplayRc {
+            ptr:    0,
+            vtable: 0,
+         };
+      };
+      // SAFETY: same argument.
+      let primary = unsafe { (hook.orig)(platform) };
+      if primary.ptr != 0 {
+         return primary;
+      }
+      let Some((ptr, vtable)) = *FALLBACK_DISPLAY.get_or_init(|| first_display(hook, platform))
+      else {
+         return primary;
+      };
+      // SAFETY: the cache owns one strong count; this hands out another. Main
+      // thread only.
+      unsafe { *(ptr as *mut usize) += 1 };
+      DisplayRc {
+         ptr,
+         vtable,
+      }
+   }
+
+   fn first_display(hook: &PrimaryDisplay, platform: *const u8) -> Option<(usize, usize)> {
+      let mut displays = DisplayVec {
+         cap: 0,
+         ptr: std::ptr::null(),
+         len: 0,
+      };
+      // SAFETY: same platform.
+      unsafe { (hook.displays)(&raw mut displays, platform) };
+      if displays.len == 0
+         || displays.cap < displays.len
+         || displays.ptr.is_null()
+         || !displays.ptr.is_aligned()
+      {
+         log::warn!("desktop overlay: displays() returned no readable Vec");
+         return None;
+      }
+      // SAFETY: `len > 0`. The `Vec` and the rest are leaked, once.
+      let first = unsafe { *displays.ptr };
+      log::info!(
+         "desktop overlay: no primary display, using the first of {}",
+         displays.len
+      );
+      Some((first.ptr, first.vtable))
+   }
+
+   fn install_primary_display(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let found = crate::located::get("locate::linux_primary_display", || {
+         phoenix_sigs::locate::linux_primary_display(ix)
+      });
+      let found = match found {
+         Ok(found) => found,
+         Err(err) => {
+            log::warn!("desktop overlay: {err}");
+            return;
+         },
+      };
+      // `displays` returns through `x8` on arm64.
+      let displays = if crate::X86_CODE {
+         Some(found.displays)
+      } else {
+         phoenix_hook::image::sret_caller(found.displays)
+      };
+      let Some(displays) = displays else {
+         log::warn!("desktop overlay: no memory for a displays thunk");
+         return;
+      };
+      // SAFETY: from `prepare`, before Discord's threads run.
+      let trampoline = match unsafe {
+         image.hook_entry(
+            found.primary_display,
+            primary_display_detour as *const () as usize,
+         )
+      } {
+         Ok(trampoline) => trampoline,
+         Err(err) => {
+            log::warn!("desktop overlay: {err}");
+            return;
+         },
+      };
+      // SAFETY: located by sigs.
+      let _ = PRIMARY_DISPLAY.set(unsafe {
+         PrimaryDisplay {
+            orig:     std::mem::transmute::<usize, PrimaryDisplayFn>(trampoline),
+            displays: std::mem::transmute::<usize, DisplaysFn>(displays),
+         }
+      });
+      log::info!(
+         "desktop overlay: hooked primary_display @ {:#x}",
+         found.primary_display
+      );
+   }
+
    pub struct Linux;
 
    impl DesktopOs for Linux {
-      fn install(image: &Image<'static>) {
-         let found = match desktop::wayland_frame(image) {
+      fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+         skip_va_scaler(image);
+         allow_avdec_h264(image, ix);
+         offer_system_frames();
+         install_primary_display(image, ix);
+         let found = crate::located::get("locate::wayland_frame", || {
+            phoenix_sigs::locate::wayland_frame(ix)
+         });
+         let found = match found {
             Ok(found) => found,
             Err(err) => {
                log::warn!("desktop redraw: {err}, plugin UI waits for the next frame");
                return;
             },
          };
-         let prologue = desktop::Prologues::of(x86::Abi::of(image)).frame;
          // SAFETY: from `prepare`, before Discord's threads run; the detour
          // has `frame`'s signature.
-         let trampoline = match unsafe {
-            image.hook_entry(
-               found.frame,
-               prologue.pattern,
-               prologue.len,
-               frame_detour as *const () as usize,
-            )
-         } {
-            Ok(trampoline) => trampoline,
-            Err(err) => {
-               log::warn!("desktop redraw: {err}");
-               return;
-            },
-         };
+         let trampoline =
+            match unsafe { image.hook_entry(found.frame, frame_detour as *const () as usize) } {
+               Ok(trampoline) => trampoline,
+               Err(err) => {
+                  log::warn!("desktop redraw: {err}");
+                  return;
+               },
+            };
          // SAFETY: both are functions of these signatures, located by sigs.
          let _ = FRAME.set(unsafe {
             Frame {
@@ -351,6 +687,26 @@ mod linux {
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
          x86::read_memory(addr, len)
       }
+
+      /// The distribution's `PRETTY_NAME` and the kernel release.
+      fn system() -> String {
+         let distro = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|release| {
+               release.lines().find_map(|line| {
+                  line
+                     .strip_prefix("PRETTY_NAME=")
+                     .map(|name| name.trim_matches('"').to_owned())
+               })
+            })
+            .unwrap_or_else(|| "Linux".to_owned());
+         let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+         format!("{distro}, kernel {}", kernel.trim())
+      }
+
+      fn primary_held() -> Option<bool> {
+         None
+      }
    }
 }
 
@@ -369,7 +725,7 @@ mod macos {
       /// Points Discord's relaunch after an update at the launcher in
       /// `$SUNBIRD`, set by the copy's Info.plist, since the updated bundle is
       /// signed by Discord again and ignores the loader.
-      fn install(image: &Image<'static>) {
+      fn install(image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {
          const SCRIPT: &[u8] = br#"while kill -0 $0 2>&-;do sleep .2;done;/usr/bin/open -n "${SUNBIRD:-$1}";rm -rf "$2""#;
 
          let at = match phoenix_sigs::macos::relaunch_script(image) {
@@ -427,6 +783,30 @@ mod macos {
 
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
          x86::read_memory(addr, len)
+      }
+
+      /// `kern.osproductversion`, like `13.5`.
+      fn system() -> String {
+         let mut buf = [0u8; 32];
+         let mut len = buf.len();
+         // SAFETY: the name is NUL-terminated and `buf` holds `len` bytes.
+         let ok = unsafe {
+            libc::sysctlbyname(
+               c"kern.osproductversion".as_ptr(),
+               buf.as_mut_ptr().cast(),
+               &raw mut len,
+               std::ptr::null_mut(),
+               0,
+            )
+         } == 0;
+         let version = buf.get(..len).filter(|_| ok).map(|bytes| {
+            String::from_utf8_lossy(bytes).trim_end_matches('\0').to_owned()
+         });
+         format!("macOS {}", version.unwrap_or_default())
+      }
+
+      fn primary_held() -> Option<bool> {
+         None
       }
    }
 }

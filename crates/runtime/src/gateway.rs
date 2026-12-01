@@ -14,6 +14,7 @@ use std::{
       PoisonError,
       atomic::{
          AtomicBool,
+         AtomicU8,
          AtomicU64,
          AtomicUsize,
          Ordering,
@@ -29,6 +30,7 @@ use phoenix_sigs::{
    HandlerResult,
    REST_WORDS,
    RawStr,
+   index::Isa,
    registry::{
       EventId,
       GatewayRegistry,
@@ -49,7 +51,9 @@ struct Gateway {
    /// The handlers' addresses, retargeted to a trampoline when the handler
    /// itself is hooked too ([`call_handler_through`]).
    originals: Vec<AtomicUsize>,
-   hooked:    Vec<AtomicBool>,
+   hooked:    Vec<AtomicU8>,
+   /// What this build's handlers return for success.
+   ok:        usize,
 }
 
 static GATEWAY: OnceLock<Gateway> = OnceLock::new();
@@ -237,13 +241,18 @@ pub fn swap(
       .iter()
       .map(|(_, entry)| AtomicUsize::new(entry.handler))
       .collect();
-   let hooked = registry.iter().map(|_| AtomicBool::new(false)).collect();
+   let hooked = registry.iter().map(|_| AtomicU8::new(0)).collect();
+   let ok = registry
+      .ok_word(image, Isa::HOST)
+      .and_then(|word| usize::try_from(word).map_err(|err| err.to_string()))
+      .map_err(Error::OkWord)?;
 
    GATEWAY
       .set(Gateway {
          registry,
          originals,
          hooked,
+         ok,
       })
       .map_err(|_| Error::AlreadyStarted)?;
    let gateway = GATEWAY.get().expect("GATEWAY was set above");
@@ -292,7 +301,7 @@ pub fn dispatch(event: EventId, data: &str) -> Option<bool> {
    // thread's stack, and the event borrows strings that outlive the call.
    let original = gateway.original(event);
    let result = unsafe { original(handling.store, &raw const synthetic, handling.ctx) };
-   Some(result.is_ok())
+   Some(result.is(gateway.ok))
 }
 
 /// The live registry entry named `name`, like `MESSAGE_CREATE`.
@@ -316,7 +325,7 @@ pub fn check_optimistic_delete(channel_id: u64, message_id: u64) -> bool {
    let Some(id) = gateway.registry.id("MESSAGE_DELETE") else {
       return false;
    };
-   if !gateway.hooked[id.index()].load(Ordering::Acquire) || IN_JS.get() {
+   if gateway.hooked[id.index()].load(Ordering::Acquire) == 0 || IN_JS.get() {
       return false;
    }
    let Some(state) = STATE.get() else {
@@ -335,12 +344,12 @@ pub fn check_optimistic_delete(channel_id: u64, message_id: u64) -> bool {
 /// Its `after` hooks run before Phoenix applies it, and it cannot be dropped.
 pub fn intercept(event: EventId, data: &str) -> Option<String> {
    let gateway = GATEWAY.get()?;
-   if !gateway.hooked[event.index()].load(Ordering::Acquire) || IN_JS.get() {
+   if gateway.hooked[event.index()].load(Ordering::Acquire) == 0 || IN_JS.get() {
       return None;
    }
    let state = STATE.get()?;
    let name = &gateway.registry.entry(event).name;
-   let replaced = match run_js(state, |engine| engine.before(event, name, data))? {
+   let replaced = match before_all(state, event, name, data) {
       Before::Keep => None,
       Before::Drop => {
          log::warn!("gateway: {name} cannot be dropped, it went through");
@@ -349,7 +358,7 @@ pub fn intercept(event: EventId, data: &str) -> Option<String> {
       Before::Replace(json) => Some(json),
    };
    let applied = replaced.as_deref().unwrap_or(data);
-   run_js(state, |engine| engine.after(event, name, applied, true));
+   after_all(state, event, name, applied, true);
    replaced
 }
 
@@ -357,7 +366,7 @@ pub fn intercept(event: EventId, data: &str) -> Option<String> {
 pub fn listened(event: EventId) -> bool {
    GATEWAY
       .get()
-      .is_some_and(|gateway| gateway.hooked[event.index()].load(Ordering::Acquire))
+      .is_some_and(|gateway| gateway.hooked[event.index()].load(Ordering::Acquire) != 0)
 }
 
 /// Runs `data` through Phoenix's own handler for `event` ahead of the next
@@ -388,30 +397,73 @@ fn flush(gateway: &Gateway, store: *mut c_void, ctx: *mut c_void, rest: [u64; RE
       // SAFETY: `store` and `ctx` are the arguments of the handler call this
       // runs inside, and the event borrows strings that outlive the call.
       let original = gateway.original(event);
-      if unsafe { original(store, &raw const synthetic, ctx) }.is_ok() {
+      if unsafe { original(store, &raw const synthetic, ctx) }.is(gateway.ok) {
          continue;
       }
       log::warn!("Phoenix rejected a queued {name}");
    }
 }
 
-/// Routes `event` through the plugins.
-pub fn install(event: EventId) {
+/// The plugin engine a gateway hook belongs to.
+#[derive(Clone, Copy, Debug)]
+pub enum Owner {
+   Js   = 1,
+   Wasm = 2,
+}
+
+/// Routes `event` through `owner`'s plugins.
+pub fn install(event: EventId, owner: Owner) {
    let gateway = GATEWAY
       .get()
       .expect("start swaps the registry before plugins load");
-   if !gateway.hooked[event.index()].swap(true, Ordering::AcqRel) {
+   if gateway.hooked[event.index()].fetch_or(owner as u8, Ordering::AcqRel) == 0 {
       log::info!("hooked {}", gateway.registry.entry(event).name);
    }
 }
 
-/// Sends `event` straight to Phoenix again once no plugin listens to it.
-pub fn uninstall(event: EventId) {
+/// Stops routing `event` through `owner`'s plugins, and sends it straight to
+/// Phoenix once no engine listens.
+pub fn uninstall(event: EventId, owner: Owner) {
    let gateway = GATEWAY
       .get()
       .expect("start swaps the registry before plugins load");
-   if gateway.hooked[event.index()].swap(false, Ordering::AcqRel) {
+   if gateway.hooked[event.index()].fetch_and(!(owner as u8), Ordering::AcqRel) == owner as u8 {
       log::info!("unhooked {}", gateway.registry.entry(event).name);
+   }
+}
+
+/// Runs both engines' before-hooks on `data`: the JS plugins first, then the
+/// wasm ones on what the JS plugins left.
+fn before_all(state: &State, id: EventId, name: &str, data: &str) -> Before {
+   let js = run_js(state, |engine| engine.before(id, name, data)).unwrap_or(Before::Keep);
+   wasm_before(id, name, data, js)
+}
+
+fn wasm_before(id: EventId, name: &str, data: &str, js: Before) -> Before {
+   let mut json = match js {
+      Before::Drop => return Before::Drop,
+      Before::Keep => data.to_owned(),
+      Before::Replace(json) => json,
+   };
+   IN_JS.set(true);
+   let dropped = crate::wasm::imports::before(id, name, &mut json);
+   IN_JS.set(false);
+   if dropped {
+      Before::Drop
+   } else if json == data {
+      Before::Keep
+   } else {
+      Before::Replace(json)
+   }
+}
+
+
+fn after_all(state: &State, id: EventId, name: &str, data: &str, ok: bool) {
+   run_js(state, |engine| engine.after(id, name, data, ok));
+   {
+      IN_JS.set(true);
+      crate::wasm::imports::after(id, name, data);
+      IN_JS.set(false);
    }
 }
 
@@ -464,7 +516,7 @@ unsafe fn run_detour(
          return unsafe { fallback(store, event, ctx) };
       }
       log::error!("gateway event without a registry entry, dropped");
-      return HandlerResult::OK;
+      return HandlerResult::ok(gateway.ok);
    };
    crate::remote::record(&crate::remote::Trace::Gateway {
       event: name,
@@ -474,7 +526,7 @@ unsafe fn run_detour(
    // SAFETY: forwarded to the hooked handler unchanged or with replaced data.
    let call = |event: &GatewayEvent| unsafe { original(store, event, ctx) };
 
-   let listened = gateway.hooked[id.index()].load(Ordering::Acquire);
+   let listened = gateway.hooked[id.index()].load(Ordering::Acquire) != 0;
    let (true, Some(state), Some(data), false) = (listened, STATE.get(), data, IN_JS.get()) else {
       return call(event);
    };
@@ -484,11 +536,11 @@ unsafe fn run_detour(
       rest: event.rest,
    }));
    let original_data = data;
-   let before = run_js(state, |engine| engine.before(id, name, data)).unwrap_or(Before::Keep);
+   let before = before_all(state, id, name, data);
    let (result, data) = match &before {
       Before::Drop => {
          HANDLING.set(None);
-         return HandlerResult::OK;
+         return HandlerResult::ok(gateway.ok);
       },
       Before::Keep => (call(event), data),
       Before::Replace(json) => {
@@ -505,7 +557,7 @@ unsafe fn run_detour(
    if let (Before::Replace(json), "MESSAGE_CREATE" | "MESSAGE_UPDATE") = (&before, name) {
       remember_original(original_data, json);
    }
-   run_js(state, |engine| engine.after(id, name, data, result.is_ok()));
+   after_all(state, id, name, data, result.is(gateway.ok));
    HANDLING.set(None);
    result
 }

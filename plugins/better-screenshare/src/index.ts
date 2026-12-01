@@ -1,6 +1,3 @@
-// @description Tune Windows screen-share video, shared audio and packet pacing
-// @version 0.2.7
-
 const share = phoenix.screenshare;
 if (share) {
   const rates = [250, 500, 750, 1000, 1500, 2000, 3000, 4000, 5000, 6000, 8000, 10000, 12000, 15000, 20000]

@@ -1,7 +1,3 @@
-// @description Sends restricted custom emojis, renders emoji links and GIFs inline, and keeps Desktop Phoenix appearance choices local
-// @version 0.8.0
-// @author mantikafasi
-
 import { account, byName, channels, emojis, hasEmojiRole, ownsGuild, refresh, updateEmojis, type Emoji } from "./emoji-cache";
 import { CODE, MARKDOWN_LINK, createRenderer } from "./render";
 
