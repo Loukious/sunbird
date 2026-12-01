@@ -521,19 +521,20 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             );
             report(
                "frame-drop bypass",
-               phoenix_sigs::desktop_stream_quality::frame_drop(image).map(|found| {
-                  format!(
-                     "{} (calls {}, {})",
-                     at(found.predicate),
-                     at(found.calls[0]),
-                     at(found.calls[1])
-                  )
-               }),
+               phoenix_sigs::desktop_stream_quality::frame_drop(image)
+                  .map(|found| format!("{} (call {})", at(found.predicate), at(found.call))),
             );
             report(
                "pacer drain",
-               phoenix_sigs::desktop_stream_quality::pacer_drain(image)
-                  .map(|found| format!("{} (rate +{:#x})", at(found.entry), found.rate)),
+               phoenix_sigs::desktop_stream_quality::pacer_drain(image).map(|found| {
+                  format!(
+                     "{} (base +{:#x}, rate +{:#x}, media rate {})",
+                     at(found.entry),
+                     found.base,
+                     found.rate,
+                     at(found.media_rate)
+                  )
+               }),
             );
             let opus = phoenix_sigs::desktop_voice::bitrate(image);
             report(

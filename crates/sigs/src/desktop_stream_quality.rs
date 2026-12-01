@@ -613,16 +613,9 @@ fn sender_tick<'a>(image: &'a Image<'_>) -> Found<(usize, usize, &'a [u8])> {
 const FRAME_DROP: Pattern = Pattern::new(
    "80 79 ?? 01 0F 85 ?? ?? ?? ?? 80 79 ?? 00 74 ?? C6 41 ?? 00 83 61 ?? 00 F3 0F 10 41 ??",
 );
-const FRAME_DROP_CALLS: [(Pattern, &[u8]); 2] = [
-   (
-      Pattern::new("4C 89 E1 E8 ?? ?? ?? ?? 40 88 C7 C6 85 ?? ?? ?? ?? 01 C6 85"),
-      b"frame dropped by the frame dropper (encoder over target)",
-   ),
-   (
-      Pattern::new("4C 89 F1 E8 ?? ?? ?? ?? 89 C7 C6 85 ?? ?? ?? ?? 01 48 8D 8D"),
-      b"convergence repeat suppressed (pushback, frame dropper or bitrate share)",
-   ),
-];
+const FRAME_DROP_CALL: Pattern =
+   Pattern::new("4C 89 E1 E8 ?? ?? ?? ?? 40 88 C7 C6 85 ?? ?? ?? ?? 01 C6 85");
+const FRAME_DROP_MESSAGE: &[u8] = b"frame dropped by the frame dropper (encoder over target)";
 const DROP_LOG: Pattern = Pattern::new("48 8D 15 ?? ?? ?? ?? 4C 8D 85 ?? ?? ?? ?? 49 89 10");
 
 pub const PACER_ENTRY: Prologue = Prologue {
@@ -634,13 +627,23 @@ const PACER: Pattern = Pattern::new(
     ?? 48 89 D3 48 89 CE E8 ?? ?? ?? ?? 48 85 C0",
 );
 const PACER_RAISE: Pattern = Pattern::new("48 3B 86 ?? ?? ?? ?? 7E ?? 48 89 86 ?? ?? ?? ??");
+const PACER_DEBT: Pattern = Pattern::new(
+   "48 8B 9F ?? ?? ?? ?? 48 89 F9 E8 ?? ?? ?? ?? BA ?? ?? ?? ?? 48 89 C1 E8 ?? ?? ?? ?? 48 89 D9 \
+    48 89 C2 E8 ?? ?? ?? ?? 48 89 87 ?? ?? ?? ??",
+);
+const PACER_MEDIA_RATE: Pattern =
+   Pattern::new("48 8B 91 ?? ?? ?? ?? 48 8B 89 ?? ?? ?? ?? E9 ?? ?? ?? ??");
+pub const PACER_MEDIA_RATE_HEAD: usize = 14;
+const MIN_MEDIA_RATE: [u8; 11] = [
+   0x48, 0x89, 0xD0, 0x48, 0x39, 0xD1, 0x48, 0x0F, 0x4C, 0xC1, 0xC3,
+];
 const QUEUE_TIME: Pattern = Pattern::new(
    "56 48 83 EC ?? 48 89 CE E8 ?? ?? ?? ?? 48 8B 96 ?? ?? ?? ?? 48 89 C1 48 83 C4 ?? 5E E9",
 );
 
 pub struct FrameDrop {
    pub predicate: usize,
-   pub calls:     [usize; 2],
+   pub call:      usize,
 }
 
 pub fn frame_drop(image: &Image<'_>) -> Found<FrameDrop> {
@@ -648,37 +651,31 @@ pub fn frame_drop(image: &Image<'_>) -> Found<FrameDrop> {
       return Err("frame dropping is only mapped on Windows".into());
    }
    let predicate = one("encoder frame-drop predicate", &image.scan(FRAME_DROP))?;
-   let mut calls = [0; 2];
-   let mut callers = [0; 2];
-   for (index, (pattern, message)) in FRAME_DROP_CALLS.into_iter().enumerate() {
-      let site = one("encoder frame-drop call", &image.scan(pattern))? + 3;
-      let (start, end) = image
-         .function_bounds(site)
-         .ok_or("missing encoder function bounds")?;
-      let code = image
-         .read(start, end - start)
-         .ok_or("missing encoder function body")?;
-      let named = DROP_LOG.find_in(code).into_iter().any(|at| {
-         let literal = disasm(&code[at..], start + at, 1)
-            .first()
-            .and_then(|line| line.target);
-         literal.and_then(|literal| image.read(literal, message.len())) == Some(message)
-      });
-      if !named || call_target(image, &code[site - start..], site) != Some((5, predicate)) {
-         return Err("frame-drop decision changed".into());
-      }
-      calls[index] = site;
-      callers[index] = start;
+   let call = one("encoder frame-drop call", &image.scan(FRAME_DROP_CALL))? + 3;
+   let (start, end) = image
+      .function_bounds(call)
+      .ok_or("missing encoder function bounds")?;
+   let code = image
+      .read(start, end - start)
+      .ok_or("missing encoder function body")?;
+   let named = DROP_LOG.find_in(code).into_iter().any(|at| {
+      let literal = disasm(&code[at..], start + at, 1)
+         .first()
+         .and_then(|line| line.target);
+      literal.and_then(|literal| image.read(literal, FRAME_DROP_MESSAGE.len()))
+         == Some(FRAME_DROP_MESSAGE)
+   });
+   if !named || call_target(image, &code[call - start..], call) != Some((5, predicate)) {
+      return Err("frame-drop decision changed".into());
    }
-   if callers[0] == callers[1] {
-      return Err("frame-drop decisions share a caller".into());
-   }
-   Ok(FrameDrop { predicate, calls })
+   Ok(FrameDrop { predicate, call })
 }
 
 pub struct PacerDrain {
-   pub entry: usize,
-   pub rate:  usize,
+   pub entry:      usize,
+   pub base:       usize,
+   pub rate:       usize,
+   pub media_rate: usize,
 }
 
 pub fn pacer_drain(image: &Image<'_>) -> Found<PacerDrain> {
@@ -717,16 +714,44 @@ pub fn pacer_drain(image: &Image<'_>) -> Found<PacerDrain> {
       .collect();
    one("pacer expected queue time", &readers)?;
    if base == rate
+      || !base.is_multiple_of(8)
       || !rate.is_multiple_of(8)
+      || i32::try_from(base).is_err()
       || i32::try_from(rate).is_err()
       || read(raise + 3)? != base
       || read(raise + 12)? != rate
    {
       return Err("pacer queue rate fields changed".into());
    }
+   let debt = one("pacer media debt update", &image.scan(PACER_DEBT))?;
+   let call = debt + 10;
+   let media_rate = image
+      .read(call, 5)
+      .and_then(|code| call_target(image, code, call))
+      .map(|(_, target)| target)
+      .ok_or("missing effective media rate call")?;
+   let getter = image
+      .read(media_rate, 19)
+      .ok_or("missing effective media rate body")?;
+   let ceiling = read(media_rate + 3)?;
+   let tail = media_rate + PACER_MEDIA_RATE_HEAD;
+   let minimum = disasm(&getter[PACER_MEDIA_RATE_HEAD..], tail, 1)
+      .first()
+      .and_then(|line| line.target);
+   if !PACER_MEDIA_RATE.find_in(getter).starts_with(&[0])
+      || read(media_rate + 10)? != rate
+      || ceiling == base
+      || ceiling == rate
+      || !ceiling.is_multiple_of(8)
+      || minimum.and_then(|at| image.read(at, MIN_MEDIA_RATE.len())) != Some(&MIN_MEDIA_RATE)
+   {
+      return Err("pacer media rate limit changed".into());
+   }
    Ok(PacerDrain {
       entry,
+      base: base as usize,
       rate: rate as usize,
+      media_rate,
    })
 }
 

@@ -35,6 +35,7 @@ type EncoderParams = unsafe extern "C" fn(*mut u32, *const u8) -> *mut u32;
 type EncoderLimit = unsafe extern "C" fn(*mut i32) -> u64;
 type DropFrame = unsafe extern "C" fn(*mut u8) -> bool;
 type UpdatePacer = unsafe extern "C" fn(*mut i64, i64);
+type PacerMediaRate = unsafe extern "C" fn(*const i64) -> i64;
 type SetKeyframe = unsafe extern "C" fn(*mut i32, u32, u64, u32);
 
 /// Explicit resolution/FPS, as opposed to a named stream preset.
@@ -61,7 +62,8 @@ static OVERRIDE: RwLock<Option<VideoOverride>> = RwLock::new(None);
 static FRAME_DROP: OnceLock<DropFrame> = OnceLock::new();
 static FRAME_DROP_READY: AtomicBool = AtomicBool::new(false);
 static BYPASS_FRAME_DROP: AtomicBool = AtomicBool::new(false);
-static PACER: OnceLock<(UpdatePacer, usize)> = OnceLock::new();
+static PACER: OnceLock<(UpdatePacer, usize, usize)> = OnceLock::new();
+static PACER_MEDIA_RATE: OnceLock<PacerMediaRate> = OnceLock::new();
 static PACER_MBPS: AtomicU32 = AtomicU32::new(0);
 static KEYFRAME: OnceLock<(SetKeyframe, desktop_stream_quality::SendQuality)> = OnceLock::new();
 static KEYFRAME_MS: AtomicU32 = AtomicU32::new(0);
@@ -588,29 +590,42 @@ pub fn reset_video() {
 
 fn install_frame_drop(image: &Image<'static>) -> Result<(), String> {
    let found = desktop_stream_quality::frame_drop(image)?;
-   // SAFETY: both encoder paths call this one-argument Win64 predicate.
+   // SAFETY: the verified encoder call uses this one-argument Win64 predicate.
    let original = unsafe { std::mem::transmute::<usize, DropFrame>(found.predicate) };
    let _ = FRAME_DROP.set(original);
-   for site in found.calls {
-      // SAFETY: install runs before Discord starts. The detour keeps the
-      // argument and return ABI, even if only one call was redirected.
-      unsafe {
-         redirect_call(
-            image,
-            site,
-            found.predicate,
-            drop_frame as *const () as usize,
-         )
-      }
-      .map_err(|err| err.to_string())?;
+   // SAFETY: install runs before Discord starts, and the detour keeps the
+   // call's ABI.
+   unsafe {
+      redirect_call(
+         image,
+         found.call,
+         found.predicate,
+         drop_frame as *const () as usize,
+      )
    }
+   .map_err(|err| err.to_string())?;
    FRAME_DROP_READY.store(true, Ordering::Relaxed);
-   log::info!("frame-drop bypass: installed both encoder hooks");
+   log::info!("frame-drop bypass: installed encoder hook");
    Ok(())
 }
 
 fn install_pacer(image: &Image<'static>) -> Result<(), String> {
    let found = desktop_stream_quality::pacer_drain(image)?;
+   // SAFETY: the locator verifies the two field loads in the rate getter,
+   // and installation runs before the pacer starts.
+   let rate_trampoline = unsafe {
+      hook_relative_entry(
+         image,
+         found.media_rate,
+         desktop_stream_quality::PACER_MEDIA_RATE_HEAD,
+         pacer_media_rate as *const () as usize,
+      )
+   }
+   .map_err(|err| err.to_string())?;
+   // SAFETY: the trampoline takes the native pacer reference and returns a
+   // signed rate in bits per second.
+   let original_rate = unsafe { std::mem::transmute::<usize, PacerMediaRate>(rate_trampoline) };
+   let _ = PACER_MEDIA_RATE.set(original_rate);
    let entry = desktop_stream_quality::PACER_ENTRY;
    // SAFETY: this runs at startup and the locator verified the prologue and
    // the rate field written by the native update.
@@ -625,9 +640,21 @@ fn install_pacer(image: &Image<'static>) -> Result<(), String> {
    .map_err(|err| err.to_string())?;
    // SAFETY: the trampoline takes the native pacer reference and timestamp.
    let original = unsafe { std::mem::transmute::<usize, UpdatePacer>(trampoline) };
-   let _ = PACER.set((original, found.rate));
+   let _ = PACER.set((original, found.base, found.rate));
    log::info!("pacer drain: installed native pacing hook");
    Ok(())
+}
+
+extern "C" fn pacer_media_rate(state: *const i64) -> i64 {
+   // SAFETY: the caller passes the live native pacer reference.
+   let native = unsafe { PACER_MEDIA_RATE.wait()(state) };
+   let mbps = PACER_MBPS.load(Ordering::Relaxed);
+   // The sender caps the adjusted rate before scheduling media packets.
+   if native > 0 && mbps != 0 {
+      native.max(i64::from(mbps) * 1_000_000)
+   } else {
+      native
+   }
 }
 
 pub fn frame_drop_available() -> bool {
@@ -655,15 +682,17 @@ extern "C" fn drop_frame(state: *mut u8) -> bool {
 }
 
 extern "C" fn update_pacer(state: *mut i64, now: i64) {
-   let &(original, offset) = PACER.wait();
+   let &(original, base_offset, rate_offset) = PACER.wait();
    let mbps = PACER_MBPS.load(Ordering::Relaxed);
    // SAFETY: the native update borrows this pacer exclusively and assigns
-   // its signed 64-bit adjusted rate before returning.
+   // its signed 64-bit adjusted rate from the verified base rate field.
    unsafe {
       original(state, now);
       if mbps != 0 {
-         let rate = state.byte_add(offset);
-         if rate.read_unaligned() > 0 {
+         let rate = state.byte_add(rate_offset);
+         let base = state.byte_add(base_offset).read_unaligned();
+         // Preserve the native rate increase when the pacer needs to catch up.
+         if base > 0 && rate.read_unaligned() == base {
             rate.write_unaligned(i64::from(mbps) * 1_000_000);
          }
       }
