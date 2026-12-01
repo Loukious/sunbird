@@ -19,6 +19,8 @@ Sunbird runs on Android, iOS, Windows, Linux, and macOS (Apple silicon). No root
 
 Phoenix is still an unreleased alpha, so today's installers also deal with its access gate and fast-changing builds. That is pre-release plumbing around the mod, not the point of Sunbird. Alpha bugs and missing Phoenix features are not Sunbird bugs, and they are not worth reporting to Discord.
 
+Telegram: [Loukious Discord Modding announcements](https://t.me/LoukiousDiscord)
+
 ## Install
 
 Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install method differs because Phoenix is packaged differently on each one:
