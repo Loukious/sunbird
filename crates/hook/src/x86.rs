@@ -1180,28 +1180,6 @@ pub type Observer = extern "C" fn(ctx: usize, regs: &Regs);
 const STUB_PAGE: usize = 0x1000;
 
 /// A fresh executable page within reach of RIP-relative operands at `addr`.
-/// The kernel takes the address as a hint, so a page it put elsewhere goes
-/// back.
-#[cfg(target_os = "linux")]
-fn alloc_near(addr: usize) -> Option<usize> {
-   const STEP: usize = 0x1_0000;
-   const REACH: usize = 0x7000_0000;
-   let home = addr & !(STEP - 1);
-   (1..REACH / STEP)
-      .flat_map(|step| [home.checked_sub(step * STEP), home.checked_add(step * STEP)])
-      .flatten()
-      .find_map(|candidate| {
-         let got = alloc_exec(candidate, STUB_PAGE)?;
-         if got.abs_diff(addr) < REACH {
-            return Some(got);
-         }
-         // SAFETY: the fresh mapping nothing else uses.
-         unsafe { libc::munmap(got as *mut c_void, STUB_PAGE) };
-         None
-      })
-}
-
-/// A fresh executable page within reach of RIP-relative operands at `addr`.
 #[cfg(windows)]
 fn alloc_near(addr: usize) -> Option<usize> {
    const GRANULARITY: usize = 0x1_0000;
@@ -1330,7 +1308,7 @@ pub unsafe fn observe(
    let mut code = stub(observer, ctx);
    // The stub ends in `jmp [rip]` on an aligned word that sunhook fills with
    // the original's entry before the function jumps to the stub.
-   while (code.len() + JMP_RIP) % 8 != 0 {
+   while !(code.len() + JMP_RIP).is_multiple_of(8) {
       code.push(0x90);
    }
    code.extend(absolute_jump(0));
