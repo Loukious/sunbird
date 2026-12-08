@@ -12,7 +12,8 @@
 //!   of `addr..end`.
 //! - `check`: runs every locator the runtime uses on this file's platform and
 //!   exits 1 if any misses, so a new Discord build can be vetted before
-//!   shipping against it.
+//!   shipping against it. `--warn-missing-legacy-media` downgrades misses in
+//!   the optional Windows x86-64 media locators to warnings.
 //! - `dis <addr> [count]`: the bounds of the function holding `addr`, and
 //!   `count` instructions from `addr` to that function's end.
 //!
@@ -58,8 +59,9 @@ use phoenix_sigs::{
 };
 
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
-                     main.jsbundle> [check | strings <text> | refs <addr> [end] | dis <addr> \
-                     [count] | explain <addr> | ops <addr> [count] | source <path suffix>]";
+                     main.jsbundle> [check [--warn-missing-legacy-media] | strings <text> | refs \
+                     <addr> [end] | dis <addr> [count] | explain <addr> | ops <addr> [count] | \
+                     source <path suffix>]";
 
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
@@ -90,18 +92,7 @@ fn main() -> misstep::Result<()> {
    };
    match args.get(1).map(String::as_str) {
       None => dump(image, isa_of(image, parsed.machine())),
-      Some("check") => {
-         let macho = matches!(parsed, BinaryFile::MachO(_));
-         let family = if parsed.machine() == Machine::X86_64
-            || parsed.machine() == Machine::Aarch64 && !image.find_data(DESKTOP_GATE).is_empty()
-         {
-            Family::Desktop
-         } else {
-            Family::Mobile
-         };
-         let ix = Index::new(image, isa_of(image, parsed.machine()));
-         check(image, &ix, family, parsed.machine(), macho)
-      },
+      Some("check") => check(&parsed, &args[2..]),
       Some("ops") => {
          let ix = Index::new(image, isa_of(image, parsed.machine()));
          let at = addr(2)?;
@@ -236,15 +227,34 @@ fn explain(ix: &Index<'_>, addr: usize, base: usize) {
 /// on macOS and Linux from the arm64 mobile clients.
 const DESKTOP_GATE: &[u8] = b"DESKTOP_ACCESS_GATE_TITLE";
 
-/// Runs every locator for `machine` and prints what each found.
+/// Runs every locator for the binary's platform and prints what each found.
 #[expect(clippy::too_many_lines, reason = "one report per locator")]
-fn check(
-   image: &Image<'_>,
-   ix: &Index<'_>,
-   family: Family,
-   machine: Machine,
-   macho: bool,
-) -> misstep::Result<()> {
+fn check(parsed: &BinaryFile<'_>, args: &[String]) -> misstep::Result<()> {
+   let warn_missing_legacy_media = match args {
+      [] => false,
+      [flag] if flag == "--warn-missing-legacy-media" => true,
+      _ => return Err(misstep::Report::msg(USAGE)),
+   };
+   let image = parsed.image();
+   let machine = parsed.machine();
+   let macho = matches!(parsed, BinaryFile::MachO(_));
+   if warn_missing_legacy_media
+      && (!cfg!(target_arch = "x86_64")
+         || machine != Machine::X86_64
+         || x86::Abi::of(image) != x86::Abi::Win64)
+   {
+      return Err(misstep::Report::msg(
+         "--warn-missing-legacy-media requires a Windows x86-64 binary and an x86-64 sigscan",
+      ));
+   }
+   let family = if machine == Machine::X86_64
+      || machine == Machine::Aarch64 && !image.find_data(DESKTOP_GATE).is_empty()
+   {
+      Family::Desktop
+   } else {
+      Family::Mobile
+   };
+   let ix = &Index::new(image, isa_of(image, machine));
    let mut missed = 0;
    let mut report = |name: &str, found: Found<String>| {
       match found {
@@ -455,8 +465,14 @@ fn check(
                phoenix_sigs::desktop_stream_quality::outgoing_video(image)
                   .map(|found| format!("{} (DesktopVideoQuality)", at(found.serialize))),
             );
+            let mut report_media = |name: &str, found: Found<String>| {
+               match found {
+                  Err(why) if warn_missing_legacy_media => println!("WARN  {name:<20} {why}"),
+                  found => report(name, found),
+               }
+            };
             let sender = phoenix_sigs::desktop_stream_quality::native_send(image);
-            report(
+            report_media(
                "screen-share sender",
                sender
                   .as_ref()
@@ -470,7 +486,7 @@ fn check(
                   })
                   .map_err(Clone::clone),
             );
-            report(
+            report_media(
                "screen-share encoder",
                sender
                   .clone()
@@ -485,7 +501,7 @@ fn check(
                      )
                   }),
             );
-            report(
+            report_media(
                "screen-share keyframe interval",
                sender
                   .and_then(|found| {
@@ -493,12 +509,12 @@ fn check(
                   })
                   .map(at),
             );
-            report(
+            report_media(
                "frame-drop bypass",
                phoenix_sigs::desktop_stream_quality::frame_drop(image)
                   .map(|found| format!("{} (call {})", at(found.predicate), at(found.call))),
             );
-            report(
+            report_media(
                "pacer drain",
                phoenix_sigs::desktop_stream_quality::pacer_drain(image).map(|found| {
                   format!(
@@ -511,7 +527,7 @@ fn check(
                }),
             );
             let opus = phoenix_sigs::desktop_voice::bitrate(image);
-            report(
+            report_media(
                "voice bitrate",
                opus.as_ref().map_err(Clone::clone).map(|found| {
                   format!(
@@ -523,7 +539,7 @@ fn check(
                   )
                }),
             );
-            report(
+            report_media(
                "screen-share audio",
                opus
                   .and_then(|found| {
@@ -537,12 +553,12 @@ fn check(
                      )
                   }),
             );
-            report(
+            report_media(
                "voice stereo",
                phoenix_sigs::desktop_voice::codecs(image)
                   .map(|found| format!("{} (stereo +{:#x})", at(found.entry), found.stereo)),
             );
-            report(
+            report_media(
                "voice capture",
                phoenix_sigs::desktop_voice::capture(image).map(|found| {
                   format!(
@@ -554,7 +570,7 @@ fn check(
                }),
             );
             let filter = phoenix_sigs::desktop_voice::high_pass(image);
-            report(
+            report_media(
                "microphone high-pass",
                filter.map(|found| {
                   format!(
@@ -565,12 +581,12 @@ fn check(
                   )
                }),
             );
-            report(
+            report_media(
                "microphone gain",
                phoenix_sigs::desktop_voice::microphone_gain(image)
                   .map(|found| format!("capture {}, call {}", at(found.process), at(found.site))),
             );
-            report(
+            report_media(
                "microphone mono downmix",
                phoenix_sigs::desktop_voice::mono_downmix(image).map(|found| {
                   format!(

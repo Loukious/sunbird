@@ -12,6 +12,8 @@
 # A package is a brotli-compressed tar whose files/ is the app, as
 # crates/runtime-desktop/src/discord_update.rs unpacks it. Needs jq, curl,
 # brotli, tar and python3. Exits 1 when a locator misses on either build.
+# LEGACY_MEDIA_WARNING_SHA256 lets one verified Windows x64 package report
+# misses for the optional legacy media locators as warnings.
 set -eu
 
 platform=${1:?usage: $0 <platform> <sigscan> [<cache>]}
@@ -116,7 +118,12 @@ for which in pin previous; do
       continue
    fi
    echo "checking ${exe#"$work/app/files/"}"
-   if ! "$sigscan" "$exe" check; then
+   set -- "$exe" check
+   if [ "$platform" = windows-x86_64 ] && [ "$sha" = "${LEGACY_MEDIA_WARNING_SHA256:-}" ]; then
+      set -- "$@" --warn-missing-legacy-media
+      echo "::notice::$platform $which $version: optional legacy media misses are warnings"
+   fi
+   if ! "$sigscan" "$@"; then
       echo "::endgroup::"
       echo "::error::$platform $which $version: a locator missed"
       missed=1

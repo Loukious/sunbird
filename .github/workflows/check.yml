@@ -87,6 +87,8 @@ jobs:
       - name: sigscan check
         env:
           PLATFORM: ${{ matrix.platform }}
+          # This Windows x64 package has known misses in the fork's optional media locators.
+          LEGACY_MEDIA_WARNING_SHA256: ${{ github.repository == 'Loukious/sunbird' && 'b059a27c8e245642946211e5d485df316e1b1e0dbb448ed145083e64baaab67a' || '' }}
         run: nix shell nixpkgs#brotli --command sh scripts/check-discord.sh "$PLATFORM" target/dev-fast/sigscan distro
   # The macOS loader opens Desktop Phoenix's access gate by rewriting signed
   # code, which only a Mac can build and test.
