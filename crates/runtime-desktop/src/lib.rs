@@ -361,10 +361,13 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
    feature("gpui_font", || gpui_font::install(&image, &ix));
+   // Both theme locators inspect the original global publisher's prologue.
+   #[cfg(windows)]
+   let appearance_themes = phoenix_sigs::desktop_appearance::themes(&image);
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
    #[cfg(windows)]
-   appearance::install(&image, home);
+   appearance::install(&image, home, appearance_themes);
    #[cfg(windows)]
    stream_quality::install(&image);
    #[cfg(windows)]

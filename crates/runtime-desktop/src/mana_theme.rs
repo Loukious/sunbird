@@ -63,12 +63,16 @@ use serde::Serialize;
 const COLOR_RING_SLOTS: usize = 8;
 
 type SetGlobalFn = unsafe extern "C" fn(*mut c_void, *mut u8);
+#[cfg(windows)]
+type BeforePublish = unsafe fn(*mut u8);
 type SyncPoolFn = unsafe extern "C" fn(*const c_void, *mut c_void) -> bool;
 type SyncThemeFn = unsafe extern "C" fn(*mut c_void);
 type DropInPlaceFn = unsafe extern "C" fn(*mut u8);
 type GetMutFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u32;
 
 struct Hooks {
+   #[cfg(windows)]
+   set_global:      usize,
    orig_set_global: SetGlobalFn,
    sync_pool:       SyncPoolFn,
    sync_theme:      SyncThemeFn,
@@ -93,6 +97,8 @@ impl Hooks {
 /// forward `incoming` even before `HOOKS` is populated.
 static ORIG_SET_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
+#[cfg(windows)]
+static BEFORE_PUBLISH: OnceLock<BeforePublish> = OnceLock::new();
 static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
 /// Lock-free active `--radius-scale` factor (`f32::NAN` bits = unset), synced
 /// from the resolved active mode's palette.
@@ -398,6 +404,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let orig_set_global = unsafe { std::mem::transmute::<usize, SetGlobalFn>(trampoline) };
    let dummy_colors = vec![0u64; found.colors_size.div_ceil(8)].into_boxed_slice();
    let _ = HOOKS.set(Hooks {
+      #[cfg(windows)]
+      set_global: found.set_global,
       orig_set_global,
       sync_pool,
       sync_theme,
@@ -415,6 +423,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       found.colors_size,
       found.get_mut
    );
+}
+
+#[cfg(windows)]
+pub(super) fn share_publisher(address: usize, size: usize, apply: BeforePublish) -> bool {
+   HOOKS
+      .get()
+      .is_some_and(|hooks| hooks.set_global == address && hooks.size == size)
+      && BEFORE_PUBLISH.set(apply).is_ok()
 }
 
 /// Whether the cross-platform `ManaTheme` semantic engine is active and has at
@@ -1241,6 +1257,11 @@ unsafe extern "C" fn set_global_detour(app: *mut c_void, incoming: *mut u8) {
 
    let mut consumed = false;
    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      #[cfg(windows)]
+      if let Some(apply) = BEFORE_PUBLISH.get() {
+         // SAFETY: registration matched this publisher and the size of its owned input.
+         unsafe { apply(incoming) };
+      }
       handle_set_global(hooks, app, incoming, &mut consumed);
    }));
    if result.is_err() {

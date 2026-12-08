@@ -55,7 +55,11 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static PATH: OnceLock<PathBuf> = OnceLock::new();
 static CHOICES: OnceLock<Mutex<Choices>> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, home: &Path) {
+pub fn install(
+   image: &Image<'static>,
+   home: &Path,
+   themes: Result<desktop_appearance::Theme, String>,
+) {
    let path = home.join("appearance.json");
    let choices = std::fs::read(&path)
       .ok()
@@ -70,7 +74,7 @@ pub fn install(image: &Image<'static>, home: &Path) {
       phoenix_runtime::js::installed_plugin_enabled(home, PLUGIN),
       Ordering::Release,
    );
-   if let Err(err) = install_themes(image) {
+   if let Err(err) = themes.and_then(|found| install_themes(image, found)) {
       log::warn!("color themes: {err}");
    }
    if let Err(err) = icons::install(image) {
@@ -111,8 +115,7 @@ fn save(edit: impl FnOnce(&mut Choices)) {
    }
 }
 
-fn install_themes(image: &Image<'static>) -> Result<(), String> {
-   let found = desktop_appearance::themes(image)?;
+fn install_themes(image: &Image<'static>, found: desktop_appearance::Theme) -> Result<(), String> {
    let selected = choices()
       .theme
       .as_ref()
@@ -136,12 +139,14 @@ fn install_themes(image: &Image<'static>) -> Result<(), String> {
       build_local_palette as *const () as usize,
    )?;
    let _ = BUILD_PALETTE.set(unsafe { std::mem::transmute::<usize, BuildPalette>(build_palette) });
-   let publish = hook(
-      found.publish,
-      desktop_appearance::PUBLISH_THEME_PROLOGUE,
-      publish_local_theme as *const () as usize,
-   )?;
-   let _ = PUBLISH.set(unsafe { std::mem::transmute::<usize, PublishTheme>(publish) });
+   if !crate::mana_theme::share_publisher(found.publish, THEME_STATE_SIZE, apply_saved_gradient) {
+      let publish = hook(
+         found.publish,
+         desktop_appearance::PUBLISH_THEME_PROLOGUE,
+         publish_local_theme as *const () as usize,
+      )?;
+      let _ = PUBLISH.set(unsafe { std::mem::transmute::<usize, PublishTheme>(publish) });
+   }
    let publish_window = hook(
       found.publish_window,
       desktop_appearance::THEME_PROLOGUE,
@@ -310,10 +315,15 @@ extern "C" fn publish_local_theme(app: *mut u8, state: *mut u8) {
    // SAFETY: the publisher takes ownership of a mutable, caller-provided
    // native theme state. Its other fields keep their original ownership.
    unsafe {
-      if let Some(gradient) = selected_gradient() {
-         write_local_theme(state, gradient);
-      }
+      apply_saved_gradient(state);
       original(app, state);
+   }
+}
+
+unsafe fn apply_saved_gradient(state: *mut u8) {
+   if let Some(gradient) = selected_gradient() {
+      // SAFETY: the caller supplies a mutable native theme state verified by the locator.
+      unsafe { write_local_theme(state, gradient) };
    }
 }
 
@@ -322,9 +332,7 @@ extern "C" fn publish_window_theme(window: usize, state: *mut u8, app: *mut u8) 
    // as it loads that window's preferences.
    // SAFETY: the window publisher consumes the same theme state as the global publisher.
    unsafe {
-      if let Some(gradient) = selected_gradient() {
-         write_local_theme(state, gradient);
-      }
+      apply_saved_gradient(state);
       PUBLISH_WINDOW.wait()(window, state, app);
    }
 }
