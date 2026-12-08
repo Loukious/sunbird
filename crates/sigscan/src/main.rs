@@ -416,18 +416,16 @@ fn check(
                phoenix_sigs::desktop_appearance::themes(image).map(|found| {
                   format!(
                      "{} ({} gradients, palette {}, publisher {}, window publisher {}, base \
-                      setter {}, gradient setter {}, select {}, pick {}, clear {}, local {})",
+                      setter {}, gradient setter {}, clear {}, local commit {})",
                      at(found.resolve),
                      found.gradients.len(),
                      at(found.build_palette),
                      at(found.publish),
-                     at(found.publish_window),
+                     found.publish_window.map_or_else(|| "global".to_owned(), at),
                      at(found.set_base),
                      at(found.apply_gradient),
-                     at(found.select),
-                     at(found.pick),
                      at(found.clear),
-                     at(found.use_local),
+                     at(found.commit_local),
                   )
                }),
             );
@@ -435,14 +433,15 @@ fn check(
                "app icons",
                phoenix_sigs::desktop_appearance::icons(image).map(|found| {
                   format!(
-                     "{} ({} icons, select {}, pick {}, settings {}, get {}, availability {})",
+                     "{} ({} icons, commit {}, radio preview {}, picker reads {} and {})",
                      at(found.resolve),
                      found.assets.len(),
-                     at(found.select),
-                     at(found.pick),
-                     at(found.settings),
-                     at(found.get),
-                     at(found.available),
+                     at(found.commit),
+                     found
+                        .radio
+                        .map_or_else(|| "native".to_owned(), |radio| at(radio.call)),
+                     at(found.display.calls[0]),
+                     at(found.display.calls[1]),
                   )
                }),
             );

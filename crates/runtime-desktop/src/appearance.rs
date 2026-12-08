@@ -1,20 +1,36 @@
-//! Local gradients and window icons backed by Desktop Phoenix's appearance catalog.
+//! Local gradients and window icons backed by Desktop Phoenix's appearance
+//! catalog.
 
 mod icons;
 
 use std::{
    mem::MaybeUninit,
-   path::{Path, PathBuf},
+   path::{
+      Path,
+      PathBuf,
+   },
    sync::{
-      Mutex, OnceLock, PoisonError,
-      atomic::{AtomicBool, AtomicUsize, Ordering},
+      Mutex,
+      OnceLock,
+      PoisonError,
+      atomic::{
+         AtomicBool,
+         AtomicUsize,
+         Ordering,
+      },
    },
 };
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::Chosen;
 use phoenix_sigs::desktop_appearance::{
-   self, Gradient, THEME_PICK_NUMBER, THEME_STATE_BASE, THEME_STATE_GRADIENT, THEME_STATE_SIZE,
+   self,
+   GRADIENT_NUMBER,
+   GRADIENT_TAG,
+   Gradient,
+   THEME_STATE_BASE,
+   THEME_STATE_GRADIENT,
+   THEME_STATE_SIZE,
 };
 
 const PLUGIN: &str = "fakenitro";
@@ -25,17 +41,14 @@ type PublishTheme = unsafe extern "C" fn(*mut u8, *mut u8);
 type PublishWindowTheme = unsafe extern "C" fn(usize, *mut u8, *mut u8);
 type ApplyGradient = unsafe extern "C" fn(*const u8, *mut u8);
 type SetBaseTheme = unsafe extern "C" fn(u32, *mut u8);
-type SelectTheme = unsafe extern "C" fn(*mut u8, u32, usize, usize, *mut u8);
-type PickTheme = unsafe extern "C" fn(*mut u8, usize, usize, *mut u8);
-type ApplyLocalTheme = unsafe extern "C" fn(u32, usize, usize, *mut u8);
+type CommitLocalTheme = unsafe extern "C" fn(*const u8, usize, usize, *mut u8);
 type ClearTheme = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut u8);
-type UseLocalTheme = unsafe extern "C" fn(*const u8) -> bool;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Choices {
    theme: Option<String>,
-   icon: Option<String>,
+   icon:  Option<String>,
 }
 
 static RESOLVE: OnceLock<ResolveTheme> = OnceLock::new();
@@ -44,11 +57,8 @@ static PUBLISH: OnceLock<PublishTheme> = OnceLock::new();
 static PUBLISH_WINDOW: OnceLock<PublishWindowTheme> = OnceLock::new();
 static APPLY_GRADIENT: OnceLock<ApplyGradient> = OnceLock::new();
 static SET_BASE: OnceLock<SetBaseTheme> = OnceLock::new();
-static SELECT: OnceLock<SelectTheme> = OnceLock::new();
-static PICK: OnceLock<PickTheme> = OnceLock::new();
-static APPLY_LOCAL: OnceLock<(usize, ApplyLocalTheme)> = OnceLock::new();
+static COMMIT_LOCAL: OnceLock<CommitLocalTheme> = OnceLock::new();
 static CLEAR: OnceLock<ClearTheme> = OnceLock::new();
-static USE_LOCAL: OnceLock<UseLocalTheme> = OnceLock::new();
 static THEMES: OnceLock<Vec<Gradient>> = OnceLock::new();
 static THEME: AtomicUsize = AtomicUsize::new(usize::MAX);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -64,9 +74,11 @@ pub fn install(
    let choices = std::fs::read(&path)
       .ok()
       .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-      .unwrap_or_else(|| Choices {
-         theme: legacy_choice(home, "clientTheme"),
-         icon: legacy_choice(home, "appIcon"),
+      .unwrap_or_else(|| {
+         Choices {
+            theme: legacy_choice(home, "clientTheme"),
+            icon:  legacy_choice(home, "appIcon"),
+         }
       });
    let _ = PATH.set(path);
    let _ = CHOICES.set(Mutex::new(choices));
@@ -79,7 +91,11 @@ pub fn install(
       crate::health::Kind::Feature,
       themes.and_then(|found| install_themes(image, found)),
    );
-   crate::health::record("app_icons", crate::health::Kind::Feature, icons::install(image));
+   crate::health::record(
+      "app_icons",
+      crate::health::Kind::Feature,
+      icons::install(image),
+   );
 }
 
 fn legacy_choice(home: &Path, key: &str) -> Option<String> {
@@ -142,18 +158,20 @@ fn install_themes(image: &Image<'static>, found: desktop_appearance::Theme) -> R
    if !crate::mana_theme::share_publisher(found.publish, THEME_STATE_SIZE, apply_saved_gradient) {
       let publish = hook(
          found.publish,
-         desktop_appearance::PUBLISH_THEME_PROLOGUE,
+         found.publish_prologue,
          publish_local_theme as *const () as usize,
       )?;
       let _ = PUBLISH.set(unsafe { std::mem::transmute::<usize, PublishTheme>(publish) });
    }
-   let publish_window = hook(
-      found.publish_window,
-      desktop_appearance::THEME_PROLOGUE,
-      publish_window_theme as *const () as usize,
-   )?;
-   let _ = PUBLISH_WINDOW
-      .set(unsafe { std::mem::transmute::<usize, PublishWindowTheme>(publish_window) });
+   if let Some(publish_window) = found.publish_window {
+      let publish_window = hook(
+         publish_window,
+         desktop_appearance::THEME_PROLOGUE,
+         publish_window_theme as *const () as usize,
+      )?;
+      let _ = PUBLISH_WINDOW
+         .set(unsafe { std::mem::transmute::<usize, PublishWindowTheme>(publish_window) });
+   }
    let _ = APPLY_GRADIENT
       .set(unsafe { std::mem::transmute::<usize, ApplyGradient>(found.apply_gradient) });
    let set_base = unsafe {
@@ -166,36 +184,18 @@ fn install_themes(image: &Image<'static>, found: desktop_appearance::Theme) -> R
    }
    .map_err(|err| err.to_string())?;
    let _ = SET_BASE.set(unsafe { std::mem::transmute::<usize, SetBaseTheme>(set_base) });
-   let select = hook(
-      found.select,
-      desktop_appearance::THEME_PROLOGUE,
-      select_theme as *const () as usize,
+   let commit = hook(
+      found.commit_local,
+      found.commit_prologue,
+      commit_local_theme as *const () as usize,
    )?;
-   let _ = SELECT.set(unsafe { std::mem::transmute::<usize, SelectTheme>(select) });
-   let pick = hook(
-      found.pick,
-      desktop_appearance::PICK_THEME_PROLOGUE,
-      pick_theme as *const () as usize,
-   )?;
-   let _ = PICK.set(unsafe { std::mem::transmute::<usize, PickTheme>(pick) });
-   let apply = unsafe { std::mem::transmute::<usize, ApplyLocalTheme>(found.apply_local) };
-   let _ = APPLY_LOCAL.set((found.context, apply));
+   let _ = COMMIT_LOCAL.set(unsafe { std::mem::transmute::<usize, CommitLocalTheme>(commit) });
    let clear = hook(
       found.clear,
       desktop_appearance::CLEAR_THEME_PROLOGUE,
       clear_theme as *const () as usize,
    )?;
    let _ = CLEAR.set(unsafe { std::mem::transmute::<usize, ClearTheme>(clear) });
-   let use_local = unsafe {
-      phoenix_hook::x86::hook_relative_entry(
-         image,
-         found.use_local,
-         16,
-         use_local_theme as *const () as usize,
-      )
-   }
-   .map_err(|err| err.to_string())?;
-   let _ = USE_LOCAL.set(unsafe { std::mem::transmute::<usize, UseLocalTheme>(use_local) });
    THEME.store(selected.unwrap_or(usize::MAX), Ordering::Release);
    let _ = THEMES.set(found.gradients);
    log::info!("appearance: installed native theme hooks");
@@ -209,22 +209,7 @@ fn selected_gradient() -> Option<&'static Gradient> {
    None
 }
 
-extern "C" fn use_local_theme(host: *const u8) -> bool {
-   if ENABLED.load(Ordering::Acquire) && THEMES.get().is_some() {
-      return true;
-   }
-   // SAFETY: forwards the existing theme picker context.
-   unsafe { USE_LOCAL.wait()(host) }
-}
-
-extern "C" fn select_theme(host: *mut u8, number: u32, event: usize, index: usize, app: *mut u8) {
-   remember_theme(number);
-   // SAFETY: forwards the native picker's arguments. The local-mode predicate
-   // makes Phoenix apply its own preset immediately.
-   unsafe { SELECT.wait()(host, number, event, index, app) };
-}
-
-fn remember_theme(number: u32) -> bool {
+fn remember_theme(number: u32) {
    if ENABLED.load(Ordering::Acquire)
       && let Some((index, gradient)) = THEMES.get().and_then(|themes| {
          themes
@@ -237,47 +222,33 @@ fn remember_theme(number: u32) -> bool {
          THEME.store(index, Ordering::Release);
          choices.theme = Some(gradient.id.clone());
       });
-      return true;
    }
-   false
 }
 
-extern "C" fn pick_theme(host: *mut u8, event: usize, window: usize, app: *mut u8) {
-   // SAFETY: the locator verified the preset field in the native radio closure.
-   let number = unsafe { host.add(THEME_PICK_NUMBER).cast::<u32>().read_unaligned() };
-   if remember_theme(number) {
-      let &(context, apply) = APPLY_LOCAL.wait();
-      let first: usize;
-      let second: usize;
-      // SAFETY: this closure carries the same host context as the original
-      // local selector. Phoenix's Rust ABI returns its two words in rax/rdx.
-      unsafe {
-         std::arch::asm!(
-            "sub rsp, 32",
-            "call {context}",
-            "add rsp, 32",
-            context = in(reg) context,
-            in("rcx") host,
-            lateout("rax") first,
-            lateout("rdx") second,
-            clobber_abi("win64"),
-         );
-         apply(number, first, second, app);
+extern "C" fn commit_local_theme(gradient: *const u8, first: usize, second: usize, app: *mut u8) {
+   // SAFETY: this call borrows the verified preset record. None initializes
+   // only its tag.
+   unsafe {
+      if gradient.add(GRADIENT_TAG).read() == 2 {
+         forget_theme();
+      } else {
+         remember_theme(gradient.add(GRADIENT_NUMBER).cast::<u32>().read_unaligned());
       }
-      crate::modal::force_redraw();
-      return;
+      COMMIT_LOCAL.wait()(gradient, first, second, app);
    }
-   // SAFETY: forwards the native radio action with its original arguments.
-   unsafe { PICK.wait()(host, event, window, app) };
 }
 
-extern "C" fn clear_theme(host: *mut u8, name: *const u8, len: usize, app: *mut u8) {
+fn forget_theme() {
    if selected_gradient().is_some() {
       save(|choices| {
          THEME.store(usize::MAX, Ordering::Release);
          choices.theme = None;
       });
    }
+}
+
+extern "C" fn clear_theme(host: *mut u8, name: *const u8, len: usize, app: *mut u8) {
+   forget_theme();
    // SAFETY: forwards the existing base-theme selection.
    unsafe { CLEAR.wait()(host, name, len, app) };
 }
@@ -322,7 +293,8 @@ extern "C" fn publish_local_theme(app: *mut u8, state: *mut u8) {
 
 unsafe fn apply_saved_gradient(state: *mut u8) {
    if let Some(gradient) = selected_gradient() {
-      // SAFETY: the caller supplies a mutable native theme state verified by the locator.
+      // SAFETY: the caller supplies a mutable native theme state verified by
+      // the locator.
       unsafe { write_local_theme(state, gradient) };
    }
 }
@@ -330,7 +302,8 @@ unsafe fn apply_saved_gradient(state: *mut u8) {
 extern "C" fn publish_window_theme(window: usize, state: *mut u8, app: *mut u8) {
    // Phoenix gives the window theme precedence over the global theme as soon
    // as it loads that window's preferences.
-   // SAFETY: the window publisher consumes the same theme state as the global publisher.
+   // SAFETY: the window publisher consumes the same theme state as the global
+   // publisher.
    unsafe {
       apply_saved_gradient(state);
       PUBLISH_WINDOW.wait()(window, state, app);
@@ -390,18 +363,19 @@ pub fn disable(plugin: &str) {
 
 #[cfg(test)]
 mod tests {
-   use super::*;
    use phoenix_sigs::desktop_appearance::GRADIENT_SIZE;
+
+   use super::*;
 
    #[test]
    fn theme_override_preserves_other_appearance_fields() {
       let mut state = [0xAA; THEME_STATE_SIZE];
       state[THEME_STATE_GRADIENT + 0x60] = 2;
       let mut gradient = Gradient {
-         id: String::new(),
-         label: String::new(),
-         data: [0xBB; GRADIENT_SIZE],
-         base: 1,
+         id:     String::new(),
+         label:  String::new(),
+         data:   [0xBB; GRADIENT_SIZE],
+         base:   1,
          number: 0,
       };
       gradient.data[0x60] = 0;

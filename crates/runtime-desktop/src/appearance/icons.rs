@@ -2,27 +2,65 @@ use std::{
    collections::HashMap,
    io::Cursor,
    ptr::null_mut,
-   sync::{Condvar, Mutex, OnceLock, PoisonError, atomic::Ordering},
+   sync::{
+      Condvar,
+      Mutex,
+      OnceLock,
+      PoisonError,
+      atomic::Ordering,
+   },
    time::Duration,
 };
 
-use super::{ENABLED, PLUGIN, choices, save};
 use image_webp::WebPDecoder;
-use phoenix_hook::{image::Image, x86};
-use phoenix_sigs::desktop_appearance::{self, ICON_PICK_ROW, ICON_ROW_WORDS};
+use phoenix_hook::{
+   image::Image,
+   x86,
+};
+use phoenix_sigs::desktop_appearance::{
+   self,
+   ICON_ROW_WORDS,
+};
 use windows_sys::{
    Win32::{
       Foundation::HWND,
       Graphics::Gdi::{
-         BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
+         BITMAPINFO,
+         BITMAPINFOHEADER,
+         CreateBitmap,
+         CreateDIBSection,
+         DIB_RGB_COLORS,
+         DeleteObject,
       },
       UI::WindowsAndMessaging::{
-         CreateIconIndirect, EnumWindows, GetClassNameW, GetPropW, GetWindowThreadProcessId, HICON,
-         ICON_BIG, ICON_SMALL, ICONINFO, IsWindowVisible, RemovePropW, SMTO_ABORTIFHUNG,
-         SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW, SetPropW, WM_GETICON, WM_SETICON,
+         CreateIconIndirect,
+         EnumWindows,
+         GetClassNameW,
+         GetPropW,
+         GetWindowThreadProcessId,
+         HICON,
+         ICON_BIG,
+         ICON_SMALL,
+         ICONINFO,
+         IsWindowVisible,
+         RemovePropW,
+         SMTO_ABORTIFHUNG,
+         SMTO_BLOCK,
+         SMTO_ERRORONEXIT,
+         SendMessageTimeoutW,
+         SetPropW,
+         WM_GETICON,
+         WM_SETICON,
       },
    },
    w,
+};
+
+use super::{
+   ENABLED,
+   PLUGIN,
+   choices,
+   save,
 };
 
 struct Selection {
@@ -31,21 +69,18 @@ struct Selection {
 }
 
 struct Icon {
-   id: String,
+   id:   String,
    webp: Box<[u8]>,
-   native: [usize; ICON_ROW_WORDS],
+   row:  [usize; ICON_ROW_WORDS],
 }
 
-type SelectIcon = unsafe extern "C" fn(*mut u8, *const u8, usize, usize, *mut u8);
-type PickIcon = unsafe extern "C" fn(*const usize, usize, *mut u8);
-type GetIcon = unsafe extern "C" fn(*mut usize, *mut u8) -> *mut usize;
-type IconAvailable = unsafe extern "C" fn(*mut u8, *mut u8) -> bool;
+type ApplyIcon = unsafe extern "C" fn(*const usize, usize, *mut u8);
+type ReadIcon =
+   unsafe extern "C" fn(*mut [usize; ICON_ROW_WORDS], *mut u8) -> *mut [usize; ICON_ROW_WORDS];
 
-static SELECT: OnceLock<SelectIcon> = OnceLock::new();
-static PICK: OnceLock<PickIcon> = OnceLock::new();
-static GET: OnceLock<GetIcon> = OnceLock::new();
-static SETTINGS: OnceLock<GetIcon> = OnceLock::new();
-static AVAILABLE: OnceLock<IconAvailable> = OnceLock::new();
+static COMMIT: OnceLock<ApplyIcon> = OnceLock::new();
+static PREVIEW: OnceLock<ApplyIcon> = OnceLock::new();
+static DISPLAY: OnceLock<ReadIcon> = OnceLock::new();
 static ASSETS: OnceLock<Vec<Icon>> = OnceLock::new();
 static SELECTION: Mutex<Selection> = Mutex::new(Selection {
    desired: None,
@@ -59,60 +94,50 @@ const WINDOW_PROPERTY: *const u16 = w!("Sunbird.AppIcon");
 
 pub fn install(image: &Image<'static>) -> Result<(), String> {
    let found = desktop_appearance::icons(image)?;
-   let prologue = desktop_appearance::SELECT_ICON_PROLOGUE;
-   // SAFETY: the locators check the ABI and the loader runs before Discord.
-   let select = unsafe {
+   let prologue = desktop_appearance::ICON_COMMIT_PROLOGUE;
+   // SAFETY: the locator verifies the native icon record and callback ABI.
+   let commit = unsafe {
       image.hook_verified_entry(
-         found.select,
+         found.commit,
          prologue.pattern,
          prologue.len,
-         select_icon as *const () as usize,
+         commit_icon as *const () as usize,
       )
    }
    .map_err(|err| err.to_string())?;
-   let _ = SELECT.set(unsafe { std::mem::transmute::<usize, SelectIcon>(select) });
-   let pick = unsafe {
-      x86::hook_relative_entry(
-         image,
-         found.pick,
-         desktop_appearance::PICK_ICON_PROLOGUE.len,
-         pick_icon as *const () as usize,
-      )
+   let _ = COMMIT.set(unsafe { std::mem::transmute::<usize, ApplyIcon>(commit) });
+   if let Some(radio) = found.radio {
+      // SAFETY: this legacy radio action forwards the same icon row and
+      // context.
+      unsafe {
+         let _ = PREVIEW.set(std::mem::transmute::<usize, ApplyIcon>(radio.preview));
+         x86::redirect_call(
+            image,
+            radio.call,
+            radio.preview,
+            preview_icon as *const () as usize,
+         )
+      }
+      .map_err(|err| err.to_string())?;
    }
-   .map_err(|err| err.to_string())?;
-   let _ = PICK.set(unsafe { std::mem::transmute::<usize, PickIcon>(pick) });
-   let prologue = desktop_appearance::ICON_SETTINGS_PROLOGUE;
-   let settings = unsafe {
-      image.hook_verified_entry(
-         found.settings,
-         prologue.pattern,
-         prologue.len,
-         icon_settings as *const () as usize,
-      )
+   let getter = found.display.getter;
+   // SAFETY: both calls initialize the picker's native icon row return slot.
+   unsafe {
+      let _ = DISPLAY.set(std::mem::transmute::<usize, ReadIcon>(getter));
+      for call in found.display.calls {
+         x86::redirect_call(image, call, getter, display_icon as *const () as usize)
+            .map_err(|err| err.to_string())?;
+      }
    }
-   .map_err(|err| err.to_string())?;
-   let _ = SETTINGS.set(unsafe { std::mem::transmute::<usize, GetIcon>(settings) });
-   let get =
-      unsafe { x86::hook_relative_entry(image, found.get, 20, get_icon as *const () as usize) }
-         .map_err(|err| err.to_string())?;
-   let _ = GET.set(unsafe { std::mem::transmute::<usize, GetIcon>(get) });
-   let available = unsafe {
-      x86::hook_relative_entry(
-         image,
-         found.available,
-         17,
-         icon_available as *const () as usize,
-      )
-   }
-   .map_err(|err| err.to_string())?;
-   let _ = AVAILABLE.set(unsafe { std::mem::transmute::<usize, IconAvailable>(available) });
    let assets = found
       .assets
       .into_iter()
-      .map(|icon| Icon {
-         id: icon.id,
-         webp: icon.webp.into(),
-         native: icon.native,
+      .map(|icon| {
+         Icon {
+            id:   icon.id,
+            webp: icon.webp.into(),
+            row:  icon.row,
+         }
       })
       .collect();
    let _ = ASSETS.set(assets);
@@ -124,82 +149,55 @@ fn catalog() -> Option<&'static [Icon]> {
    ASSETS.get().map(Vec::as_slice)
 }
 
-extern "C" fn select_icon(host: *mut u8, name: *const u8, len: usize, action: usize, app: *mut u8) {
-   if remember_icon(name, len) {
-      return;
-   }
-   // SAFETY: forwards the native action with its original arguments.
-   unsafe { SELECT.wait()(host, name, len, action, app) };
-}
-
-extern "C" fn pick_icon(option: *const usize, event: usize, app: *mut u8) {
-   // SAFETY: the locator verified the catalog row in this native radio closure.
-   let row = option.wrapping_byte_add(ICON_PICK_ROW);
-   let (name, len) = unsafe { (row.read(), row.add(1).read()) };
-   if remember_icon(name as *const u8, len) {
-      return;
-   }
-   // SAFETY: forwards the native action with its original arguments.
-   unsafe { PICK.wait()(option, event, app) };
-}
-
-fn remember_icon(name: *const u8, len: usize) -> bool {
-   if ENABLED.load(Ordering::Acquire)
-      && (1..=64).contains(&len)
-      && let Some(assets) = catalog()
-      && let Some(name) = x86::read_memory(name.addr(), len)
-      && let Some(icon) = assets.iter().find(|icon| icon.id.as_bytes() == name)
-   {
-      save(|choices| choices.icon = Some(icon.id.clone()));
-      select(PLUGIN, &icon.id);
-      crate::modal::force_redraw();
-      return true;
-   }
-   false
-}
-
-fn selected_icon() -> Option<&'static Icon> {
-   if ENABLED.load(Ordering::Acquire)
+extern "C" fn display_icon(
+   out: *mut [usize; ICON_ROW_WORDS],
+   app: *mut u8,
+) -> *mut [usize; ICON_ROW_WORDS] {
+   // SAFETY: forwards the verified return slot and app context.
+   let result = unsafe { DISPLAY.wait()(out, app) };
+   if result == out
+      && ENABLED.load(Ordering::Acquire)
       && let Some(assets) = catalog()
       && let Some(id) = &choices().icon
+      && let Some(icon) = assets.iter().find(|icon| icon.id == *id)
    {
-      return assets.iter().find(|icon| icon.id == *id);
-   }
-   None
-}
-
-extern "C" fn get_icon(out: *mut usize, app: *mut u8) -> *mut usize {
-   if let Some(icon) = selected_icon() {
-      // SAFETY: the getter initializes the caller's 40-byte return slot
-      // with a record whose string data stays mapped for the process.
-      unsafe { out.copy_from_nonoverlapping(icon.native.as_ptr(), icon.native.len()) };
-      return out;
-   }
-   // SAFETY: forwards the native getter with its original arguments.
-   unsafe { GET.wait()(out, app) }
-}
-
-extern "C" fn icon_settings(out: *mut usize, app: *mut u8) -> *mut usize {
-   // SAFETY: the native getter initializes the two icon rows and its flags.
-   let result = unsafe { SETTINGS.wait()(out, app) };
-   if let Some(icon) = selected_icon() {
-      // SAFETY: the second row starts at byte 40 and contains only static
-      // catalog data. The first row uses the same layout with an absence tag.
-      unsafe {
-         out.copy_from_nonoverlapping(icon.native.as_ptr(), icon.native.len());
-         out.add(icon.native.len())
-            .copy_from_nonoverlapping(icon.native.as_ptr(), icon.native.len());
-      }
+      // SAFETY: the picker borrows this static catalog row for display.
+      unsafe { out.write(icon.row) };
    }
    result
 }
 
-extern "C" fn icon_available(host: *mut u8, app: *mut u8) -> bool {
-   if ENABLED.load(Ordering::Acquire) && ASSETS.get().is_some() {
-      return true;
+extern "C" fn commit_icon(row: *const usize, host: usize, app: *mut u8) {
+   apply_icon(*COMMIT.wait(), row, host, app);
+}
+
+extern "C" fn preview_icon(row: *const usize, host: usize, app: *mut u8) {
+   apply_icon(*PREVIEW.wait(), row, host, app);
+}
+
+fn apply_icon(original: ApplyIcon, row: *const usize, host: usize, app: *mut u8) {
+   let selected = ENABLED
+      .load(Ordering::Acquire)
+      .then(|| row_icon(row))
+      .flatten();
+   // SAFETY: invokes the original native callback with its unchanged arguments.
+   unsafe { original(row, host, app) };
+   if let Some(icon) = selected {
+      let id = (icon.id != "AppIcon").then_some(icon.id.as_str());
+      save(|choices| choices.icon = id.map(str::to_owned));
+      select(PLUGIN, id.unwrap_or_default());
    }
-   // SAFETY: forwards the native availability check with its original arguments.
-   unsafe { AVAILABLE.wait()(host, app) }
+}
+
+fn row_icon(row: *const usize) -> Option<&'static Icon> {
+   // SAFETY: the locator verifies the first two words of the native catalog
+   // row.
+   let (name, len) = unsafe { (row.read(), row.add(1).read()) };
+   if !(1..=64).contains(&len) {
+      return None;
+   }
+   let name = x86::read_memory(name, len)?;
+   catalog()?.iter().find(|icon| icon.id.as_bytes() == name)
 }
 
 pub fn select(owner: &str, id: &str) {
