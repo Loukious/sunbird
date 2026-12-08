@@ -225,10 +225,12 @@ pub fn sync(local: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> 
       unsafe { CoInitializeEx(ptr::null_mut(), APARTMENT_THREADED) },
       "CoInitializeEx",
    )?;
-   let icon = local.join(r"DiscordPhoenix\app\Discord.exe");
+   let app = local.join(r"DiscordPhoenix\app");
+   let icon = crate::discord::client(&app);
+   let icon = icon.as_deref().unwrap_or(launcher);
    for (lnk, args, description) in &links {
       if !lnk.exists() {
-         create(lnk, launcher, args, description, &icon)?;
+         create(lnk, launcher, args, description, icon)?;
       }
    }
    Ok(())

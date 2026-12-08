@@ -1,7 +1,7 @@
 //! `sunbird.exe`, the Windows launcher, also `phoenix-inject [phoenix.dll] [--
 //! discord args]`.
 //!
-//! `Discord.exe` resolves its imports from System32 only (`DependentLoadFlags`
+//! Desktop Phoenix resolves its imports from System32 only (`DependentLoadFlags`
 //! 0x800), so a DLL planted beside it is never loaded. This starts it
 //! suspended and queues `LoadLibraryW(phoenix.dll)` as an APC on its main
 //! thread, which runs once the OS loader finishes and before Discord's own
@@ -14,6 +14,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)] mod discord;
 #[cfg(windows)] mod http;
 #[cfg(windows)] mod shortcuts;
 
@@ -212,11 +213,10 @@ mod windows {
       OsString::from_wide(&units)
    }
 
-   /// Every running process of `exe`, opened to end it: Discord's main
-   /// process and its helpers.
-   fn running(exe: &Path) -> Vec<(Handle, u32)> {
-      let name = exe.file_name().unwrap_or_default();
-      let want = exe.as_os_str().to_string_lossy().to_lowercase();
+   /// Running Phoenix executables in `app`, including one from a previous channel.
+   fn running(app: &Path) -> Vec<(Handle, u32)> {
+      let names = crate::discord::CLIENTS.map(OsStr::new);
+      let paths = names.map(|name| app.join(name).to_string_lossy().to_lowercase());
       // SAFETY: a process snapshot of the whole system.
       let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_PROCESSES, 0) };
       if snapshot as isize == -1 {
@@ -231,18 +231,22 @@ mod windows {
       while more {
          let bytes: &[u8] = as_bytes(&entry);
          let pid = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-         if entry_text(bytes, 44).eq_ignore_ascii_case(name) {
+         let name = entry_text(bytes, 44);
+         if let Some(index) = names
+            .iter()
+            .position(|known| name.eq_ignore_ascii_case(known))
+         {
             // SAFETY: opens by pid, checked for null below.
             let process = unsafe { OpenProcess(PROCESS_ACCESS, 0, pid) };
             if !process.is_null() {
                let mut path = [0u16; 1024];
                let mut len = u32::try_from(path.len()).unwrap_or(1024);
                // SAFETY: `path` holds `len` units.
-               let named = unsafe {
+               let queried = unsafe {
                   QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &raw mut len)
                } != 0;
                let path = String::from_utf16_lossy(&path[..len as usize]).to_lowercase();
-               if named && path == want {
+               if queried && path == paths[index] {
                   found.push((process, pid));
                } else {
                   // SAFETY: opened above, closed once.
@@ -380,13 +384,12 @@ mod windows {
          no_runtime = true;
       }
       let app = local.join("DiscordPhoenix").join("app");
-      let exe = app.join("Discord.exe");
-      if !exe.is_file() {
+      let Some(exe) = crate::discord::client(&app) else {
          misstep::bail!(
-            "Discord Phoenix is not installed at {}. Install it first, then open Sunbird again.",
-            exe.display()
+            "Discord Phoenix is not installed in {}. Install it first, then open Sunbird again.",
+            app.display()
          );
-      }
+      };
       let explicit = args.next_if(|arg| {
          Path::new(arg)
             .extension()
@@ -416,7 +419,7 @@ mod windows {
 
       // A second Discord hands off to the running one and exits, so Sunbird
       // would never run in the Discord the user sees.
-      let open = running(&exe);
+      let open = running(&app);
       if !open.is_empty() {
          let dll_name = dll.file_name().unwrap_or_default();
          let with_sunbird = open.iter().any(|&(_, pid)| has_module(pid, dll_name));

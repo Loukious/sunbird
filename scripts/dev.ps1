@@ -128,7 +128,18 @@ if ($Sigscan) {
    $env:CARGO_TARGET_DIR = $TargetDir
    & cargo +stable-x86_64-pc-windows-gnu build -q --release -p sigscan
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-   $exe = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\Discord.exe"
+   $app = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app"
+   $names = "Discord.exe", "DiscordDevelopment.exe", "DiscordCanary.exe", "DiscordPTB.exe"
+   $manifest = Join-Path $app "discord-packaging.json"
+   if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+      try {
+         $packaged = (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).runtime_executable
+         if ($packaged -in $names) { $names = @($packaged) + $names }
+      } catch [System.ArgumentException] {}
+   }
+   $exe = $names | ForEach-Object { Join-Path $app $_ } |
+      Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+   if (-not $exe) { throw "Discord Phoenix is not installed in $app" }
    $sigscanArgs = @($exe)
    if ($Arg) { $sigscanArgs += $Arg }
    if ($Rest) { $sigscanArgs += $Rest }
@@ -216,7 +227,7 @@ if ($Desktop) {
          ForEach-Object { Copy-Item (Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' }) $pluginDir -Force }
 
       if (-not $NoLaunch) {
-         Get-Process Discord -ErrorAction SilentlyContinue |
+         Get-Process Discord, DiscordDevelopment, DiscordCanary, DiscordPTB -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -like "*DiscordPhoenix*" } |
             Stop-Process -Force
          Start-Sleep -Milliseconds 500

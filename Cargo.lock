@@ -1086,6 +1086,8 @@ version = "0.5.0"
 dependencies = [
  "crc32fast",
  "misstep",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
