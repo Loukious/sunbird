@@ -481,13 +481,15 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(all(windows, x86_desktop))]
    appearance::install(&image, home, appearance_themes);
    #[cfg(all(windows, x86_desktop))]
-   stream_quality::install(&image);
+   feature("screenshare_controls", || stream_quality::install(&image));
    #[cfg(all(windows, x86_desktop))]
-   if let Err(err) = stream_audio::install(&image) {
-      log::warn!("screen-share audio: {err}");
-   }
+   health::record(
+      "screenshare_audio",
+      health::Kind::Feature,
+      stream_audio::install(&image),
+   );
    #[cfg(all(windows, x86_desktop))]
-   voice_quality::install(&image);
+   feature("voice_controls", || voice_quality::install(&image));
    feature("window_frames", || frames::install(&ix));
    feature("os_redraw", || Os::install(&image, &ix));
    #[cfg(target_os = "linux")]

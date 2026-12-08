@@ -74,12 +74,12 @@ pub fn install(
       phoenix_runtime::js::installed_plugin_enabled(home, PLUGIN),
       Ordering::Release,
    );
-   if let Err(err) = themes.and_then(|found| install_themes(image, found)) {
-      log::warn!("color themes: {err}");
-   }
-   if let Err(err) = icons::install(image) {
-      log::warn!("app icons: {err}");
-   }
+   crate::health::record(
+      "color_themes",
+      crate::health::Kind::Feature,
+      themes.and_then(|found| install_themes(image, found)),
+   );
+   crate::health::record("app_icons", crate::health::Kind::Feature, icons::install(image));
 }
 
 fn legacy_choice(home: &Path, key: &str) -> Option<String> {
