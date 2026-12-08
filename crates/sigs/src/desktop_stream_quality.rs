@@ -13,7 +13,7 @@ use phoenix_hook::{
 
 use crate::{
    Found,
-   desktop::Prologue,
+   Prologue,
    one,
 };
 

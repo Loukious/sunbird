@@ -33,7 +33,6 @@ use crate::{
          exports::sunbird::plugin::ui_handler::Event as UiEvent,
          sunbird::plugin::ui,
       },
-      host,
       imports::{
          Mounted,
          Node,
@@ -42,6 +41,7 @@ use crate::{
          refusal,
       },
       lock,
+      session::Session,
    },
 };
 
@@ -61,6 +61,7 @@ pub struct NodeData {
    pub(crate) page:      Option<u64>,
    /// What the user typed into an input, which replaces its `initial`.
    pub(crate) typed:     Option<String>,
+   pub(crate) highlight: bool,
 }
 
 impl NodeData {
@@ -76,17 +77,17 @@ impl NodeData {
          mounted: None,
          page: None,
          typed: None,
+         highlight: false,
       }))
    }
 }
 
 struct Page {
-   plugin: String,
-   store:  u64,
-   title:  String,
-   root:   Arc<Mutex<NodeData>>,
+   session: Weak<Session>,
+   title:   String,
+   root:    Arc<Mutex<NodeData>>,
    /// The node behind each key of the last drawing.
-   keys:   BTreeMap<u32, Weak<Mutex<NodeData>>>,
+   keys:    BTreeMap<u32, Weak<Mutex<NodeData>>>,
 }
 
 static PAGES: Mutex<BTreeMap<u64, Page>> = Mutex::new(BTreeMap::new());
@@ -124,7 +125,13 @@ fn kind(data: &NodeData) -> PageKind {
       ui::Component::Text(text) => {
          PageKind::Text {
             text:  text.value.clone(),
-            style: text.style.into(),
+            style: match text.style {
+               ui::TextStyle::Body => TextStyle::Body,
+               ui::TextStyle::Muted => TextStyle::Muted,
+               ui::TextStyle::Heading => TextStyle::Heading,
+               ui::TextStyle::Label => TextStyle::Label,
+               ui::TextStyle::Code => TextStyle::Code { highlight: data.highlight },
+            },
             color: text.color,
          }
       },
@@ -189,18 +196,6 @@ impl From<ui::Align> for Align {
          ui::Align::Center => Self::Center,
          ui::Align::End => Self::End,
          ui::Align::Stretch => Self::Stretch,
-      }
-   }
-}
-
-impl From<ui::TextStyle> for TextStyle {
-   fn from(style: ui::TextStyle) -> Self {
-      match style {
-         ui::TextStyle::Body => Self::Body,
-         ui::TextStyle::Muted => Self::Muted,
-         ui::TextStyle::Heading => Self::Heading,
-         ui::TextStyle::Label => Self::Label,
-         ui::TextStyle::Code => Self::Code,
       }
    }
 }
@@ -280,8 +275,7 @@ impl Guest {
          root:  draw(&tree, &mut keys),
       };
       lock(&PAGES).insert(id, Page {
-         plugin: self.plugin.name.clone(),
-         store: self.store,
+         session: self.session.clone(),
          title,
          root: Arc::clone(&tree),
          keys,
@@ -327,7 +321,7 @@ pub fn event(id: u64, event: PageEvent) {
          },
          PageEvent::Dismissed => Some(Arc::clone(&page.root)),
       };
-      let plugin = (page.plugin.clone(), page.store);
+      let session = page.session.clone();
       let closed = matches!(event, PageEvent::Dismissed)
          .then(|| pages.remove(&id))
          .flatten();
@@ -335,9 +329,9 @@ pub fn event(id: u64, event: PageEvent) {
       if let Some(page) = closed {
          lock(&page.root).page = None;
       }
-      node.map(|node| (plugin, node))
+      node.map(|node| (session, node))
    };
-   let Some(((plugin_name, store), node)) = found else {
+   let Some((session, node)) = found else {
       return;
    };
    let mut data = lock(&node);
@@ -352,11 +346,11 @@ pub fn event(id: u64, event: PageEvent) {
       PageEvent::Dismissed => UiEvent::Dismissed,
    };
    drop(data);
-   let Some(plugin) = host().and_then(|host| host.plugin(&plugin_name)) else {
+   let Some(session) = session.upgrade() else {
       return;
    };
    let place = place_here();
-   plugin.run(store, Box::new(move |accessor, exports| {
+   session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
          match exports.ui.as_ref() {
             Some(handler) => handler.call_on_event(accessor, tag, ui_event, place).await,

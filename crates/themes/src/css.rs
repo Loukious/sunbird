@@ -306,6 +306,22 @@ fn classify_media(selector: &str) -> Option<Scope> {
 
 const MAX_MEDIA_DEPTH: usize = 8;
 
+/// Whether `css` declares a `@shader background` block outside comments.
+/// Strings and nested blocks aren't told apart, which only matters for a
+/// sheet quoting that text.
+#[must_use]
+pub fn has_background_shader(css: &str) -> bool {
+   let (clean, _) = strip_comments_and_meta(css);
+   clean.match_indices("@shader").any(|(at, rule)| {
+      let rest = &clean[at + rule.len()..];
+      let name = rest.trim_start();
+      name.len() < rest.len()
+         && name
+            .strip_prefix("background")
+            .is_some_and(|after| after.starts_with(|c: char| c.is_ascii_whitespace() || c == '{'))
+   })
+}
+
 /// Parses `.theme.css` into header metadata and scoped custom property maps.
 #[must_use]
 pub fn parse_css(css: &str) -> ParsedCss {
@@ -533,15 +549,6 @@ fn push_capped(out: &mut String, piece: &str) {
       }
       out.push_str(&piece[..end]);
    }
-}
-
-/// Resolves all `var(--name)` and `var(--name, fallback)` references inside
-/// `value` against `vars`, guarding against cycles, fan-out, and excessive
-/// nesting.
-#[must_use]
-pub fn resolve_vars(value: &str, vars: &BTreeMap<String, String>) -> String {
-   let mut resolver = VarResolver::new(vars);
-   resolver.expand_str(value, 0)
 }
 
 /// Resolves every custom property in `vars` once using memoized DFS with

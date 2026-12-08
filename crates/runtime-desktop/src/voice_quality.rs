@@ -121,7 +121,7 @@ fn bypass_filter() -> bool {
 }
 
 pub fn install(image: &Image<'static>) {
-   let hook = |entry, prologue: phoenix_sigs::desktop::Prologue, detour| {
+   let hook = |entry, prologue: phoenix_sigs::Prologue, detour| {
       // SAFETY: install runs before Discord starts. Each target's locator
       // checks its entry and each detour forwards the native Win64 arguments.
       unsafe { image.hook_verified_entry(entry, prologue.pattern, prologue.len, detour) }

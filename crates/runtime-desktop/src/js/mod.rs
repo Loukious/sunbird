@@ -7,14 +7,14 @@ pub mod native;
 pub mod themes;
 pub mod ui;
 
-#[cfg(windows)] use std::collections::HashSet;
+#[cfg(all(windows, x86_desktop))] use std::collections::HashSet;
 use std::{
    cell::RefCell,
    collections::HashMap,
 };
 
-#[cfg(windows)] use rquickjs::Object;
-use phoenix_ui_desktop::Shortcut;
+use phoenix_runtime::ShortcutSpec as Shortcut;
+#[cfg(all(windows, x86_desktop))] use rquickjs::Object;
 use rquickjs::{
    Ctx,
    Function,
@@ -71,7 +71,7 @@ pub struct Desktop<'js> {
    pub emoji_pickers:    RefCell<Vec<(u64, String)>>,
    /// `phoenix.messages.onStickerPick` handlers by id and plugin.
    pub sticker_pickers:  RefCell<Vec<(u64, String, Function<'js>)>>,
-   #[cfg(windows)]
+   #[cfg(all(windows, x86_desktop))]
    stream_quality:    RefCell<HashSet<String>>,
    /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
    pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
@@ -107,7 +107,7 @@ unsafe impl<'js> JsLifetime<'js> for Desktop<'js> {
    type Changed<'to> = Desktop<'to>;
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, x86_desktop))]
 pub fn stream_quality<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -135,7 +135,7 @@ pub fn stream_quality<'js>(
    api.set("streamQuality", quality)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, x86_desktop))]
 pub fn screenshare<'js>(ctx: &Ctx<'js>, plugin: &str, api: &Object<'js>) -> rquickjs::Result<()> {
    use crate::stream_quality as stream;
 
@@ -190,7 +190,7 @@ pub fn screenshare<'js>(ctx: &Ctx<'js>, plugin: &str, api: &Object<'js>) -> rqui
    api.set("screenshare", screen)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, x86_desktop))]
 pub fn voice_quality<'js>(ctx: &Ctx<'js>, plugin: &str, api: &Object<'js>) -> rquickjs::Result<()> {
    use crate::voice_quality::CaptureChannels;
    if plugin != "voice-quality" {
@@ -253,7 +253,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return;
    };
-   #[cfg(windows)]
+   #[cfg(all(windows, x86_desktop))]
    {
       if name == "better-screenshare" {
          crate::stream_quality::reset_video();
@@ -277,7 +277,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    if list.len() != before {
       accessories::set_active_count(list.len());
       accessories::clear_cache();
-      accessories::invalidate_discord_windows();
+      accessories::redraw();
    }
    drop(list);
 
@@ -290,7 +290,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       if decorations.len() != before {
          place.decorations().set_active_count(decorations.len());
          place.decorations().clear_cache();
-         accessories::invalidate_discord_windows();
+         place.redraw();
       }
    }
 
@@ -346,7 +346,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       .retain(|(_, plugin, shortcut, _)| {
          let held = plugin == name;
          if held {
-            shortcuts::release(*shortcut);
+            shortcuts::release(shortcut);
          }
          !held
       });

@@ -120,7 +120,7 @@ fn install_themes(image: &Image<'static>, found: desktop_appearance::Theme) -> R
       .theme
       .as_ref()
       .and_then(|id| found.gradients.iter().position(|theme| theme.id == *id));
-   let hook = |address, prologue: phoenix_sigs::desktop::Prologue, detour| {
+   let hook = |address, prologue: phoenix_sigs::Prologue, detour| {
       // SAFETY: runs before Discord's threads. The locators checked each
       // native ABI and the detours use the same signatures.
       unsafe { image.hook_verified_entry(address, prologue.pattern, prologue.len, detour) }

@@ -6,7 +6,7 @@ use phoenix_hook::{
    x86::{Abi, call_target, disasm, jump_target},
 };
 
-use crate::{Found, desktop::Prologue, one};
+use crate::{Found, Prologue, one};
 
 pub const THEME_PROLOGUE: Prologue = Prologue {
    pattern: Pattern::new("55 41 57 41 56 41 54 56 57 53 48 81 EC ?? ?? ?? ??"),

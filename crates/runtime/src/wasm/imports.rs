@@ -7,10 +7,15 @@
 
 use std::{
    collections::BTreeMap,
+   path::{
+      Path,
+      PathBuf,
+   },
    sync::{
       Arc,
+      Condvar,
+      LazyLock,
       Mutex,
-      OnceLock,
       PoisonError,
       Weak,
       atomic::{
@@ -21,15 +26,16 @@ use std::{
    },
    time::{
       Duration,
-      Instant,
       SystemTime,
       UNIX_EPOCH,
    },
 };
 
-use futures::channel::oneshot;
 use phoenix_sigs::registry::EventId;
-use serde_json::Value as Json;
+use serde_json::{
+   Value as Json,
+   value::RawValue,
+};
 use wasmtime::component::{
    Accessor,
    HasSelf,
@@ -45,7 +51,11 @@ use crate::{
    Decoration,
    Holding,
    IconSpec,
+   MenuEntry,
    MountSlot,
+   PanelButtonSpec,
+   PanelSpec,
+   ProgressSpec,
    Setting,
    ShortcutSpec,
    Tweak,
@@ -58,11 +68,15 @@ use crate::{
    permissions::{
       Links,
       Permission,
+      Permissions,
+      UrlHost,
+      url_host,
+      web_url,
    },
    wasm::{
       Guest,
       OWNED,
-      Plugin,
+      Shared,
       actions,
       bindings::{
          exports::sunbird::plugin::{
@@ -71,7 +85,6 @@ use crate::{
             ui_handler::Event as UiEvent,
          },
          sunbird::plugin::{
-            commands,
             discord,
             discord_write,
             gateway,
@@ -79,6 +92,7 @@ use crate::{
             http,
             log as guest_log,
             messages,
+            native,
             rewrite,
             settings,
             storage,
@@ -100,12 +114,17 @@ use crate::{
          Entity,
          Lease,
       },
-      host as wasm_host,
       pages::{
          self,
          NodeData,
       },
       picks::PickHook,
+      session::{
+         Session,
+         detach,
+         exec,
+         off_thread,
+      },
       tabs::ProfileTab,
    },
 };
@@ -118,6 +137,21 @@ pub(crate) fn next_id() -> u64 {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The URLs in Discord's replies to plugins' own GETs, which vouch for a
+/// rewrite handing them back, like a message fetched to fill a page.
+static SEEN: LazyLock<Mutex<crate::js::SeenUrls>> = LazyLock::new(Mutex::default);
+
+fn seen(url: &str) -> bool {
+   lock(&SEEN).contains(url)
+}
+
+fn remember(links: &Links) {
+   let mut seen = lock(&SEEN);
+   for url in links.urls() {
+      seen.insert(url);
+   }
 }
 
 fn snowflake(json: Option<&Json>) -> Option<u64> {
@@ -158,10 +192,10 @@ impl host::Host for Guest {
    }
 
    fn defer(&mut self, tag: u32, id: u64) {
-      let Some(plugin) = wasm_host().and_then(|host| host.plugin(&self.plugin.name)) else {
+      let Some(session) = self.session.upgrade() else {
          return;
       };
-      plugin.run(self.store, Box::new(move |accessor, exports| {
+      session.run(Box::new(move |accessor, exports| {
          Box::pin(async move { exports.lifecycle.call_deferred(accessor, tag, id).await })
       }));
    }
@@ -171,54 +205,14 @@ impl host::Host for Guest {
 /// the host's stack.
 const TREE_DEPTH: usize = 64;
 
-/// Every plugin's pending sleeps, by deadline, which one thread ends.
-static SLEEPS: Mutex<BTreeMap<(Instant, u64), oneshot::Sender<()>>> = Mutex::new(BTreeMap::new());
-
-fn sleeper() -> Option<&'static std::thread::Thread> {
-   static SLEEPER: OnceLock<std::thread::Thread> = OnceLock::new();
-   static STARTING: Mutex<()> = Mutex::new(());
-   if let Some(sleeper) = SLEEPER.get() {
-      return Some(sleeper);
-   }
-   let _starting = lock(&STARTING);
-   if let Some(sleeper) = SLEEPER.get() {
-      return Some(sleeper);
-   }
-   let spawned = std::thread::Builder::new()
-      .name("sunbird-wasm-sleep".to_owned())
-      .spawn(|| {
-         loop {
-            let now = Instant::now();
-            let next = {
-               let mut sleeps = lock(&SLEEPS);
-               let waiting = sleeps.split_off(&(now, u64::MAX));
-               for (_, done) in std::mem::replace(&mut *sleeps, waiting) {
-                  let _ = done.send(());
-               }
-               sleeps.retain(|_, done| !done.is_canceled());
-               sleeps.keys().next().map(|(at, _)| *at)
-            };
-            match next {
-               Some(at) => std::thread::park_timeout(at.saturating_duration_since(now)),
-               None => std::thread::park(),
-            }
-         }
-      })
-      .inspect_err(|err| log::error!("wasm: no sleep thread: {err}"))
-      .ok()?;
-   Some(SLEEPER.get_or_init(|| spawned.thread().clone()))
-}
-
 impl<T: Send> host::HostWithStore<T> for HasSelf<Guest> {
    async fn sleep(_accessor: &Accessor<T, Self>, ms: u32) {
-      let Some(sleeper) = sleeper() else {
+      let Some(exec) = exec() else {
          return;
       };
-      let at = Instant::now() + Duration::from_millis(ms.min(3_600_000).into());
-      let (tx, rx) = oneshot::channel::<()>();
-      lock(&SLEEPS).insert((at, next_id()), tx);
-      sleeper.unpark();
-      let _ = rx.await;
+      let _ = exec
+         .sleep(Duration::from_millis(ms.min(3_600_000).into()))
+         .await;
    }
 }
 
@@ -234,15 +228,117 @@ impl guest_log::Host for Guest {
    }
 }
 
+/// A plugin's storage file, parsed once and written behind on the I/O pool.
+/// Every copy of a plugin shares it through [`stored`], so a replaced plugin
+/// reads writes still queued and two writers never race on one file.
+#[derive(Default)]
+pub(crate) struct Stored {
+   values:  Option<BTreeMap<String, Box<RawValue>>>,
+   /// `values` changed since the writer last took them.
+   dirty:   bool,
+   writing: bool,
+   /// A write failed since the plugin last stored something.
+   failed:  bool,
+}
+
+static STORED: Mutex<BTreeMap<PathBuf, Weak<Mutex<Stored>>>> = Mutex::new(BTreeMap::new());
+
+/// The storage state for the file at `path`, shared while any copy holds it.
+pub(crate) fn stored(path: &Path) -> Arc<Mutex<Stored>> {
+   let mut every = lock(&STORED);
+   every.retain(|_, stored| stored.strong_count() > 0);
+   if let Some(stored) = every.get(path).and_then(Weak::upgrade) {
+      return stored;
+   }
+   let stored = Arc::default();
+   every.insert(path.to_owned(), Arc::downgrade(&stored));
+   stored
+}
+
+/// Storage writers running or queued, which [`flush`] waits out.
+static WRITERS: Mutex<usize> = Mutex::new(0);
+static WRITTEN: Condvar = Condvar::new();
+
+/// Waits up to `wait` for queued storage writes to reach the disk.
+pub(crate) fn flush(wait: Duration) {
+   let writers = lock(&WRITERS);
+   drop(
+      WRITTEN
+         .wait_timeout_while(writers, wait, |writers| *writers > 0)
+         .unwrap_or_else(PoisonError::into_inner),
+   );
+}
+
+/// Writes a plugin's storage until it stops changing. Dropped unrun or
+/// unwound, it lets the next change start another.
+struct Writer(Option<Arc<Shared>>);
+
+impl Writer {
+   fn start(plugin: Arc<Shared>) -> Self {
+      *lock(&WRITERS) += 1;
+      Self(Some(plugin))
+   }
+
+   fn run(mut self) {
+      let Some(plugin) = self.0.as_ref() else {
+         return;
+      };
+      loop {
+         let bytes = {
+            let mut stored = lock(&plugin.stored);
+            if !std::mem::take(&mut stored.dirty) {
+               stored.writing = false;
+               break;
+            }
+            stored
+               .values
+               .as_ref()
+               .map(serde_json::to_vec)
+               .transpose()
+         };
+         let written = match bytes {
+            Ok(Some(bytes)) => crate::atomic_file::replace(&plugin.storage, &bytes),
+            Ok(None) => Ok(()),
+            Err(err) => Err(err.into()),
+         };
+         if let Err(err) = written {
+            log::error!("[{}] storage: {err}", plugin.name);
+            lock(&plugin.stored).failed = true;
+         }
+      }
+      self.0 = None;
+   }
+}
+
+impl Drop for Writer {
+   fn drop(&mut self) {
+      if let Some(plugin) = self.0.take() {
+         lock(&plugin.stored).writing = false;
+      }
+      *lock(&WRITERS) -= 1;
+      WRITTEN.notify_all();
+   }
+}
+
 impl Guest {
-   /// A file that can't be read or parsed is an error, so a write never
-   /// replaces it.
-   fn stored(&self) -> Result<serde_json::Map<String, Json>, storage::StorageError> {
+   /// Runs `use_values` on the parsed file. A file that can't be read or
+   /// parsed is an error, so a write never replaces it.
+   fn with_stored<R>(
+      &self,
+      use_values: impl FnOnce(&mut BTreeMap<String, Box<RawValue>>) -> R,
+   ) -> Result<R, storage::StorageError> {
+      let mut stored = lock(&self.plugin.stored);
+      let values = match stored.values.take() {
+         Some(values) => values,
+         None => self.read_stored()?,
+      };
+      Ok(use_values(stored.values.insert(values)))
+   }
+
+   fn read_stored(&self) -> Result<BTreeMap<String, Box<RawValue>>, storage::StorageError> {
       let bytes = match std::fs::read(&self.plugin.storage) {
          Ok(bytes) => bytes,
-         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(serde_json::Map::new());
-         },
+         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
          Err(err) => {
             log::error!("[{}] storage: {err}", self.plugin.name);
             return Err(storage::StorageError::Disk);
@@ -253,27 +349,47 @@ impl Guest {
          storage::StorageError::BadJson
       })
    }
+
+   /// Marks the file changed for the writer, so the store never waits on
+   /// serializing or the disk. Reports a write that failed since the last
+   /// change.
+   fn write_behind(&self) -> Result<(), storage::StorageError> {
+      let (start, failed) = {
+         let mut stored = lock(&self.plugin.stored);
+         stored.dirty = true;
+         (
+            !std::mem::replace(&mut stored.writing, true),
+            std::mem::take(&mut stored.failed),
+         )
+      };
+      if start {
+         let writer = Writer::start(Arc::clone(&self.plugin));
+         detach(move || writer.run());
+      }
+      if failed {
+         return Err(storage::StorageError::Disk);
+      }
+      Ok(())
+   }
 }
 
 impl storage::Host for Guest {
    fn get(&mut self, key: String) -> Option<String> {
-      self.stored().ok()?.get(&key).map(Json::to_string)
+      self
+         .with_stored(|values| values.get(&key).map(|value| value.get().to_owned()))
+         .ok()
+         .flatten()
    }
 
    fn set(&mut self, key: String, json: String) -> Result<(), storage::StorageError> {
-      let value =
-         serde_json::from_str::<Json>(&json).map_err(|_| storage::StorageError::BadJson)?;
-      let mut stored = self.stored()?;
-      stored.insert(key, value);
-      self.save(&stored)
+      let value = RawValue::from_string(json).map_err(|_| storage::StorageError::BadJson)?;
+      self.with_stored(|values| values.insert(key, value))?;
+      self.write_behind()
    }
 
    fn delete(&mut self, key: String) {
-      let Ok(mut stored) = self.stored() else {
-         return;
-      };
-      if stored.remove(&key).is_some()
-         && let Err(err) = self.save(&stored)
+      if self.with_stored(|values| values.remove(&key).is_some()) == Ok(true)
+         && let Err(err) = self.write_behind()
       {
          log::error!("[{}] storage: {err:?}", self.plugin.name);
       }
@@ -281,19 +397,8 @@ impl storage::Host for Guest {
 
    fn keys(&mut self) -> Vec<String> {
       self
-         .stored()
-         .map_or_default(|stored| stored.keys().cloned().collect())
-   }
-}
-
-impl Guest {
-   fn save(&self, stored: &serde_json::Map<String, Json>) -> Result<(), storage::StorageError> {
-      let path = &self.plugin.storage;
-      let bytes = serde_json::to_vec(stored).map_err(|_| storage::StorageError::BadJson)?;
-      if let Some(dir) = path.parent() {
-         std::fs::create_dir_all(dir).map_err(|_| storage::StorageError::Disk)?;
-      }
-      crate::atomic_file::replace(path, &bytes).map_err(|_| storage::StorageError::Disk)
+         .with_stored(|values| values.keys().cloned().collect())
+         .unwrap_or_default()
    }
 }
 
@@ -303,6 +408,8 @@ pub fn value_of(chosen: &Chosen) -> settings::Value {
       Chosen::Switch(on) => settings::Value::Switch(*on),
       Chosen::Number(number) => settings::Value::Number(*number),
       Chosen::Text(text) => settings::Value::Text(text.clone()),
+      // WIT has no multiselect, so a list here was saved by a JS plugin of the same name.
+      Chosen::List(_) => settings::Value::None,
    }
 }
 
@@ -377,7 +484,7 @@ impl settings::Host for Guest {
          Control::Text(text) | Control::Secret(text) => settings::Value::Text(text),
          Control::Select { chosen, .. } => settings::Value::Text(chosen),
          Control::Number(number) => settings::Value::Number(number),
-         Control::Button => settings::Value::None,
+         Control::Multi { .. } | Control::Button | Control::Notice { .. } => settings::Value::None,
       }
    }
 }
@@ -385,8 +492,7 @@ impl settings::Host for Guest {
 /// A gateway registration, either side of Discord's handler.
 struct Hook {
    id:      u64,
-   plugin:  String,
-   store:   u64,
+   session: Weak<Session>,
    tag:     u32,
    event:   EventId,
    filter:  gateway::Filter,
@@ -422,8 +528,7 @@ impl Guest {
       let id = next_id();
       lock(&HOOKS).push(Hook {
          id,
-         plugin: self.plugin.name.clone(),
-         store: self.store,
+         session: self.session.clone(),
          tag,
          event,
          filter,
@@ -613,34 +718,99 @@ fn matches(filter: &gateway::Filter, json: &Json) -> bool {
       )
 }
 
+/// Whether any plugin hooks `event` on that side, checked before parsing it.
+fn hooked(event: EventId, rewrite: bool) -> bool {
+   lock(&HOOKS)
+      .iter()
+      .any(|hook| hook.event == event && hook.rewrite == rewrite)
+}
+
 /// The registrations for `event` on one side of the handler, by plugin.
-fn hooks_for(event: EventId, rewrite: bool, json: &Json) -> Vec<(String, u64, u32)> {
+fn hooks_for(event: EventId, rewrite: bool, json: &Json) -> Vec<(Weak<Session>, u32)> {
    lock(&HOOKS)
       .iter()
       .filter(|hook| hook.event == event && hook.rewrite == rewrite && matches(&hook.filter, json))
-      .map(|hook| (hook.plugin.clone(), hook.store, hook.tag))
+      .map(|hook| (hook.session.clone(), hook.tag))
       .collect()
 }
 
-pub fn before(event: EventId, name: &str, json: &mut String) -> bool {
-   let Some(host) = wasm_host() else {
-      return false;
-   };
+/// The links in the text the hooks so far accepted, once a check needed
+/// them, so each check scans only the text a hook proposes.
+#[derive(Default)]
+struct Vouched(Option<Links>);
+
+impl Vouched {
+   fn gateway_added(
+      &mut self,
+      permissions: &Permissions,
+      before: &str,
+      after: &str,
+   ) -> Option<UrlHost> {
+      self.added(permissions, || Links::in_payload(before), after)
+   }
+
+   /// The host `after` points Discord at that the plugin has no grant for and
+   /// the accepted text `before` did not hold. Keeps `after`'s links when it
+   /// passes.
+   fn added(
+      &mut self,
+      permissions: &Permissions,
+      before: impl FnOnce() -> Links,
+      after: &str,
+   ) -> Option<UrlHost> {
+      if permissions.points_anywhere() {
+         self.0 = None;
+         return None;
+      }
+      let vouched = self.0.get_or_insert_with(before);
+      let proposed = Links::scan(after);
+      let host = permissions.added(vouched, &proposed, seen);
+      if host.is_none() {
+         self.0 = Some(proposed);
+      }
+      host
+   }
+}
+
+/// A payload's tree, matching the text the event goes on with, so its
+/// observers reuse it.
+pub struct Parsed(Arc<Mutex<Doc>>);
+
+pub enum Rewritten {
+   Dropped,
+   Kept(Option<Parsed>),
+   Replaced(String, Option<Parsed>),
+}
+
+/// Runs the rewrite hooks for `event` on `json`. Each sees the tree the ones
+/// before it left, and an edit a hook may not make, or one a trap cut short,
+/// goes back to the last accepted text.
+#[must_use]
+pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
+   if !hooked(event, true) {
+      return Rewritten::Kept(None);
+   }
    let Ok(parsed) = serde_json::from_str::<Json>(json) else {
-      return false;
+      return Rewritten::Kept(None);
    };
    let hooks = hooks_for(event, true, &parsed);
-   if hooks.is_empty() {
-      return false;
-   }
-   let current = Doc::shared(parsed);
-   for (plugin_name, store, tag) in hooks {
-      let Some(plugin) = host.plugin(&plugin_name) else {
+   let mut current = Doc::shared(parsed);
+   let mut accepted = None::<String>;
+   let mut vouched = Vouched::default();
+   let mut edited = false;
+   for (session, tag) in hooks {
+      let Some(session) = session.upgrade() else {
          continue;
       };
-      let before = lock(&current).parsed.clone();
+      // An earlier hook can retain an entity in its resource table, which must
+      // not see this hook's edits.
+      if Arc::get_mut(&mut current).is_none() {
+         let snapshot = lock(&current).parsed.clone();
+         current = Doc::shared(snapshot);
+      }
+      lock(&current).changed = false;
       let lease = Lease::new(&current, true);
-      let verdict = host.blocking(&plugin, store, async |accessor, exports| {
+      let verdict = session.blocking(async |accessor, exports| {
          let Some(handler) = exports.rewrite.as_ref() else {
             return Ok(Verdict::Keep);
          };
@@ -656,58 +826,121 @@ pub fn before(event: EventId, name: &str, json: &mut String) -> bool {
          verdict
       });
       lease.end();
-      match verdict {
-         Some(Verdict::Drop) => return true,
-         Some(Verdict::Keep) => {},
-         None => {
-            lock(&current).parsed = before;
-            continue;
-         },
+      if matches!(verdict, Some(Verdict::Drop)) {
+         return Rewritten::Dropped;
       }
-      let mut shared = lock(&current);
-      if shared.changed && refused(&plugin, &before, &shared.parsed) {
-         shared.parsed = before;
+      let mut doc = lock(&current);
+      if !doc.changed {
+         continue;
       }
+      edited = true;
+      let before = accepted.as_deref().unwrap_or(json);
+      if verdict.is_some() {
+         match written(&doc.parsed) {
+            None => log::warn!("[{}] dropped a rewrite nested too deep", session.shared.name),
+            Some(text) => {
+               let Some(host) = vouched.gateway_added(&session.shared.permissions, before, &text)
+               else {
+                  accepted = Some(text);
+                  continue;
+               };
+               log::warn!("[{}] dropped a rewrite adding {host:?}", session.shared.name);
+            },
+         }
+      }
+      // The text came from this tree, or from Phoenix and parsed already.
+      let Ok(tree) = serde_json::from_str(before) else {
+         let Some(text) = accepted else {
+            return Rewritten::Kept(None);
+         };
+         return Rewritten::Replaced(text, None);
+      };
+      doc.parsed = tree;
    }
-   let shared = lock(&current);
-   if shared.changed {
-      *json = shared.parsed.to_string();
+   let parsed = Some(Parsed(Arc::clone(&current)));
+   match accepted {
+      Some(text) => Rewritten::Replaced(text, parsed),
+      // An edit that went back still sends the payload as the tree writes it.
+      None if edited => Rewritten::Replaced(lock(&current).parsed.to_string(), parsed),
+      None => Rewritten::Kept(parsed),
    }
-   false
 }
 
-/// Whether `after` points Discord at a host the plugin has no grant for.
-fn refused(plugin: &Plugin, before: &Json, after: &Json) -> bool {
-   let (before, after) = (
-      Links::scan(&before.to_string()),
-      Links::scan(&after.to_string()),
-   );
-   let Some(host) = plugin.shared.permissions.added(&before, &after, |_| false) else {
-      return false;
+/// `json` as text, like `to_string`, when `serde_json` can parse it back. It
+/// refuses 128 levels of nesting, and an edit can nest a subtree that parsed
+/// alone below one that brings it past that, while the next rollback has to
+/// parse the accepted text.
+fn written(json: &Json) -> Option<String> {
+   use std::io::{
+      self,
+      Write,
    };
-   log::warn!("[{}] dropped a rewrite adding {host:?}", plugin.shared.name);
-   true
+
+   struct Nesting<'a> {
+      depth:   usize,
+      deepest: &'a mut usize,
+   }
+   impl Nesting<'_> {
+      fn open<W: ?Sized + Write>(&mut self, out: &mut W, mark: &[u8]) -> io::Result<()> {
+         self.depth += 1;
+         *self.deepest = (*self.deepest).max(self.depth);
+         out.write_all(mark)
+      }
+      fn close<W: ?Sized + Write>(&mut self, out: &mut W, mark: &[u8]) -> io::Result<()> {
+         self.depth -= 1;
+         out.write_all(mark)
+      }
+   }
+   impl serde_json::ser::Formatter for Nesting<'_> {
+      fn begin_array<W: ?Sized + Write>(&mut self, out: &mut W) -> io::Result<()> {
+         self.open(out, b"[")
+      }
+      fn end_array<W: ?Sized + Write>(&mut self, out: &mut W) -> io::Result<()> {
+         self.close(out, b"]")
+      }
+      fn begin_object<W: ?Sized + Write>(&mut self, out: &mut W) -> io::Result<()> {
+         self.open(out, b"{")
+      }
+      fn end_object<W: ?Sized + Write>(&mut self, out: &mut W) -> io::Result<()> {
+         self.close(out, b"}")
+      }
+   }
+   let mut text = Vec::new();
+   let mut deepest = 0;
+   let nesting = Nesting {
+      depth:   0,
+      deepest: &mut deepest,
+   };
+   serde::Serialize::serialize(
+      json,
+      &mut serde_json::Serializer::with_formatter(&mut text, nesting),
+   )
+   .ok()?;
+   (deepest < 128).then_some(())?;
+   String::from_utf8(text).ok()
 }
 
-pub fn after(event: EventId, name: &str, json: &str) {
-   let Some(host) = wasm_host() else {
-      return;
-   };
-   let Ok(parsed) = serde_json::from_str::<Json>(json) else {
-      return;
-   };
-   let hooks = hooks_for(event, false, &parsed);
-   if hooks.is_empty() {
+/// Runs the observers of `json`, reusing the tree [`before`] left for it.
+pub fn after(event: EventId, name: &str, json: &str, parsed: Option<Parsed>) {
+   if !hooked(event, false) {
       return;
    }
-   let current = Doc::shared(parsed);
-   for (plugin_name, store, tag) in hooks {
-      let Some(plugin) = host.plugin(&plugin_name) else {
+   let current = if let Some(Parsed(current)) = parsed {
+      current
+   } else {
+      let Ok(parsed) = serde_json::from_str::<Json>(json) else {
+         return;
+      };
+      Doc::shared(parsed)
+   };
+   let hooks = hooks_for(event, false, &lock(&current).parsed);
+   for (session, tag) in hooks {
+      let Some(session) = session.upgrade() else {
          continue;
       };
       let lease = Lease::new(&current, false);
       let name = name.to_owned();
-      plugin.run(store, Box::new(move |accessor, exports| {
+      session.run(Box::new(move |accessor, exports| {
          Box::pin(async move {
             let Some(handler) = exports.gateway.as_ref() else {
                return Ok(());
@@ -729,10 +962,9 @@ pub fn after(event: EventId, name: &str, json: &str) {
 }
 
 struct Outgoing {
-   id:     u64,
-   plugin: String,
-   store:  u64,
-   tag:    u32,
+   id:      u64,
+   session: Weak<Session>,
+   tag:     u32,
 }
 
 static SENDS: Mutex<Vec<Outgoing>> = Mutex::new(Vec::new());
@@ -752,8 +984,7 @@ impl messages::Host for Guest {
       let id = next_id();
       lock(&SENDS).push(Outgoing {
          id,
-         plugin: self.plugin.name.clone(),
-         store: self.store,
+         session: self.session.clone(),
          tag,
       });
       Ok(self.table.push(SendHook { id })?)
@@ -784,24 +1015,21 @@ pub fn intercepts_sends() -> bool {
 /// `text` after every wasm send hook, or `None` when one drops the send.
 #[must_use]
 pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
-   let Some(host) = wasm_host() else {
-      return Some(text);
-   };
    let sends = lock(&SENDS)
       .iter()
-      .map(|send| (send.plugin.clone(), send.store, send.tag))
+      .map(|send| (send.session.clone(), send.tag))
       .collect::<Vec<_>>();
    let place = Place {
       channel: channel.and_then(|channel| channel.parse().ok()),
       guild:   None,
    };
    let mut current = text;
-   for (plugin_name, store, tag) in sends {
-      let Some(plugin) = host.plugin(&plugin_name) else {
+   for (session, tag) in sends {
+      let Some(session) = session.upgrade() else {
          continue;
       };
       let input = current.clone();
-      let verdict = host.blocking(&plugin, store, async |accessor, exports| {
+      let verdict = session.blocking(async |accessor, exports| {
          let Some(handler) = exports.messages.as_ref() else {
             return Ok(SendVerdict::Keep);
          };
@@ -811,8 +1039,8 @@ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
          Some(SendVerdict::Drop) => return None,
          Some(SendVerdict::Replace(text)) => {
             let (before, after) = (Links::scan(&current), Links::scan(&text));
-            if let Some(host) = plugin.shared.permissions.added(&before, &after, |_| false) {
-               log::warn!("[{plugin_name}] dropped a send rewrite adding {host:?}");
+            if let Some(host) = session.shared.permissions.added(&before, &after, |_| false) {
+               log::warn!("[{}] dropped a send rewrite adding {host:?}", session.shared.name);
                continue;
             }
             current = text;
@@ -832,8 +1060,7 @@ fn private(path: &str) -> bool {
 
 struct Watch {
    id:       u64,
-   plugin:   String,
-   store:    u64,
+   session:  Weak<Session>,
    tag:      u32,
    writes:   bool,
    endpoint: discord::Endpoint,
@@ -912,8 +1139,7 @@ impl Guest {
       }
       lock(&WATCHES).push(Watch {
          id,
-         plugin: self.plugin.name.clone(),
-         store: self.store,
+         session: self.session.clone(),
          tag,
          writes,
          endpoint: route.endpoint,
@@ -957,23 +1183,13 @@ impl discord_write::Host for Guest {
    }
 }
 
-/// Runs `work` on a fresh thread and waits for it without blocking the
-/// guest's store.
-pub(crate) async fn off_thread<R: Send + 'static>(
-   name: &str,
-   work: impl FnOnce() -> R + Send + 'static,
-) -> Option<R> {
-   let (tx, rx) = oneshot::channel();
-   std::thread::Builder::new()
-      .name(name.to_owned())
-      .spawn(move || {
-         let _ = tx.send(work());
-      })
-      .ok()?;
-   rx.await.ok()
+/// The plugin whose store `accessor` reaches.
+pub(crate) fn owner<T>(accessor: &Accessor<T, HasSelf<Guest>>) -> Arc<Shared> {
+   accessor.with(|mut access| Arc::clone(&access.get().plugin))
 }
 
 async fn api(
+   plugin: &Arc<Shared>,
    method: &'static str,
    path: String,
    body: Option<String>,
@@ -981,7 +1197,7 @@ async fn api(
    if !path.starts_with('/') {
       return Err(discord::RequestError::BadPath);
    }
-   let sent = off_thread("sunbird-wasm-discord", move || {
+   let sent = off_thread(plugin, move || {
       let platform = crate::platform().ok_or(discord::RequestError::NoSessionYet)?;
       let headers = body
          .is_some()
@@ -1000,24 +1216,30 @@ async fn api(
    })
    .await
    .ok_or(discord::RequestError::Network)??;
+   let body = String::from_utf8_lossy(&sent.body).into_owned();
+   // Not an error reply, which quotes back whatever the plugin sent, and not a
+   // write's.
+   if method == "GET" && (200..300).contains(&sent.status) {
+      remember(&Links::scan(&body));
+   }
    Ok(discord::Response {
       status: u16::try_from(sent.status).unwrap_or(0),
-      body:   String::from_utf8_lossy(&sent.body).into_owned(),
+      body,
    })
 }
 
 impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
    async fn get(
-      _accessor: &Accessor<T, Self>,
+      accessor: &Accessor<T, Self>,
       path: String,
    ) -> Result<discord::Response, discord::RequestError> {
-      api("GET", path, None).await
+      api(&owner(accessor), "GET", path, None).await
    }
 }
 
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    async fn send(
-      _accessor: &Accessor<T, Self>,
+      accessor: &Accessor<T, Self>,
       request: discord_write::Write,
    ) -> Result<discord::Response, discord::RequestError> {
       let method = match request.method {
@@ -1026,15 +1248,15 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
          discord_write::WriteMethod::Patch => "PATCH",
          discord_write::WriteMethod::Delete => "DELETE",
       };
-      api(method, request.path, request.body).await
+      api(&owner(accessor), method, request.path, request.body).await
    }
 
    async fn command(
-      _accessor: &Accessor<T, Self>,
+      accessor: &Accessor<T, Self>,
       name: String,
       args: String,
    ) -> Result<String, String> {
-      off_thread("sunbird-wasm-command", move || {
+      off_thread(&owner(accessor), move || {
          crate::discord::command(&name, &args).map_err(|err| err.to_string())
       })
       .await
@@ -1042,7 +1264,7 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    }
 
    async fn authorize(
-      _accessor: &Accessor<T, Self>,
+      accessor: &Accessor<T, Self>,
       client_id: u64,
       redirect_uri: String,
       scopes: Vec<String>,
@@ -1053,7 +1275,7 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
          scopes,
          response_type: "code".to_owned(),
       };
-      off_thread("sunbird-wasm-authorize", move || {
+      off_thread(&owner(accessor), move || {
          crate::discord::authorize(&request).map_err(|err| err.to_string())
       })
       .await
@@ -1061,18 +1283,33 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    }
 }
 
-/// A body as the guests see it: parsed when it is JSON, with its text.
-fn body_of(bytes: &[u8], writable: bool) -> (Lease, Body) {
-   let text = std::str::from_utf8(bytes).ok().map(str::to_owned);
-   let parsed = text
-      .as_deref()
+/// A body as a document the hooks share.
+#[derive(Clone)]
+struct BodyDoc {
+   doc:     Arc<Mutex<Doc>>,
+   /// Whether the body was JSON; when not, `doc` holds null.
+   is_json: bool,
+}
+
+/// `bytes` as a document.
+fn parse_body(bytes: &[u8]) -> BodyDoc {
+   let parsed = std::str::from_utf8(bytes)
+      .ok()
       .and_then(|text| serde_json::from_str::<Json>(text).ok());
-   let json = parsed.is_some();
-   let lease = Lease::new(&Doc::shared(parsed.unwrap_or(Json::Null)), writable);
+   BodyDoc {
+      is_json: parsed.is_some(),
+      doc:     Doc::shared(parsed.unwrap_or(Json::Null)),
+   }
+}
+
+/// A body as the guests see it: parsed when it is JSON, with its bytes.
+fn body_of(bytes: Arc<Vec<u8>>, writable: bool) -> (Lease, Body) {
+   let BodyDoc { doc, is_json } = parse_body(&bytes);
+   let lease = Lease::new(&doc, writable);
    let body = Body {
       root: lease.root(),
-      text,
-      json,
+      bytes,
+      json: is_json,
    };
    (lease, body)
 }
@@ -1084,16 +1321,12 @@ fn edited(lease: &Lease) -> Option<String> {
 }
 
 /// Whether `after` adds a host `plugin` has no grant for to `before`.
-fn adds_foreign(plugin: &Plugin, before: &[u8], after: &str) -> bool {
+fn adds_foreign(plugin: &Shared, before: &[u8], after: &str) -> bool {
    let (before, after) = (
       Links::scan(&String::from_utf8_lossy(before)),
       Links::scan(after),
    );
-   plugin
-      .shared
-      .permissions
-      .added(&before, &after, |_| false)
-      .is_some()
+   plugin.permissions.added(&before, &after, |_| false).is_some()
 }
 
 /// Runs the wasm request interceptors among `matched` on a request the client
@@ -1101,9 +1334,6 @@ fn adds_foreign(plugin: &Plugin, before: &[u8], after: &str) -> bool {
 #[must_use]
 pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8]) -> RequestAction {
    use crate::wasm::bindings::exports::sunbird::plugin::discord_write_handler::RequestVerdict;
-   let Some(host) = wasm_host() else {
-      return RequestAction::Pass;
-   };
    if private(path) {
       return RequestAction::Pass;
    }
@@ -1115,17 +1345,17 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
       .filter(|watch| {
          matched.contains(&watch.id) && watch.writes && endpoint::is(&watch.endpoint, path)
       })
-      .map(|watch| (watch.plugin.clone(), watch.store, watch.tag))
+      .map(|watch| (watch.session.clone(), watch.tag))
       .collect::<Vec<_>>();
    let mut current = body.to_vec();
    let mut changed = false;
-   for (plugin_name, store, tag) in watches {
-      let Some(plugin) = host.plugin(&plugin_name) else {
+   for (session, tag) in watches {
+      let Some(session) = session.upgrade() else {
          continue;
       };
       let request = endpoint::request(method_enum, path);
-      let (lease, body) = body_of(&current, true);
-      let verdict = host.blocking(&plugin, store, async |accessor, exports| {
+      let (lease, body) = body_of(Arc::new(current.clone()), true);
+      let verdict = session.blocking(async |accessor, exports| {
          let Some(handler) = exports.discord_write.as_ref() else {
             return Ok(RequestVerdict::Keep);
          };
@@ -1149,8 +1379,8 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
          },
          None => continue,
       };
-      if adds_foreign(&plugin, &current, &text) {
-         log::warn!("[{plugin_name}] dropped a request rewrite adding a foreign host");
+      if adds_foreign(&session.shared, &current, &text) {
+         log::warn!("[{}] dropped a request rewrite adding a foreign host", session.shared.name);
          continue;
       }
       current = text.into_bytes();
@@ -1160,6 +1390,45 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
       RequestAction::Replace(current)
    } else {
       RequestAction::Pass
+   }
+}
+
+/// A response as the hooks so far left it, parsed once for all of them.
+struct Draft {
+   status:  i32,
+   bytes:   Arc<Vec<u8>>,
+   /// `bytes` parsed, once a hook needed them.
+   doc:     Option<BodyDoc>,
+   vouched: Vouched,
+}
+
+impl Draft {
+   fn new(status: i32, body: Vec<u8>) -> Self {
+      Self {
+         status,
+         bytes: Arc::new(body),
+         doc: None,
+         vouched: Vouched::default(),
+      }
+   }
+
+   /// The document the next hook sees.
+   fn doc(&mut self, writes: bool) -> BodyDoc {
+      let body = self.doc.get_or_insert_with(|| parse_body(&self.bytes));
+      // Even a finished writer can retain a readable entity in its resource table.
+      if writes && Arc::get_mut(&mut body.doc).is_none() {
+         let snapshot = lock(&body.doc).parsed.clone();
+         body.doc = Doc::shared(snapshot);
+      }
+      body.clone()
+   }
+
+   fn added_host(&mut self, permissions: &Permissions, text: &str) -> Option<UrlHost> {
+      self.vouched.added(
+         permissions,
+         || Links::scan(&String::from_utf8_lossy(&self.bytes)),
+         text,
+      )
    }
 }
 
@@ -1173,9 +1442,6 @@ pub fn intercept_response(
    status: i32,
    body: Vec<u8>,
 ) -> (i32, Vec<u8>) {
-   let Some(host) = wasm_host() else {
-      return (status, body);
-   };
    let Some(method_enum) = method_of(method) else {
       return (status, body);
    };
@@ -1185,19 +1451,30 @@ pub fn intercept_response(
    let watches = lock(&WATCHES)
       .iter()
       .filter(|watch| matched.contains(&watch.id) && endpoint::is(&watch.endpoint, path))
-      .map(|watch| (watch.plugin.clone(), watch.store, watch.tag, watch.writes))
+      .map(|watch| (watch.session.clone(), watch.tag, watch.writes))
       .collect::<Vec<_>>();
-   let (mut status, mut body) = (status, body);
-   for (plugin_name, store, tag, writes) in watches {
-      let Some(plugin) = host.plugin(&plugin_name) else {
+   let mut draft = Draft::new(status, body);
+   for (session, tag, writes) in watches {
+      let Some(session) = session.upgrade() else {
          continue;
       };
       let request = endpoint::request(method_enum, path);
-      let code = u16::try_from(status).unwrap_or(0);
-      let (lease, view) = body_of(&body, writes);
+      let code = u16::try_from(draft.status).unwrap_or(0);
+      let BodyDoc { doc, is_json } = draft.doc(writes);
+      // Observers can't edit, so only a writer clears the mark, and an
+      // observer still reading doesn't hold up the next hook.
+      if writes {
+         lock(&doc).changed = false;
+      }
+      let lease = Lease::new(&doc, writes);
+      let view = Body {
+         root: lease.root(),
+         bytes: Arc::clone(&draft.bytes),
+         json: is_json,
+      };
       let held = lease.clone();
       let (tx, rx) = mpsc::channel::<Option<discord::Response>>();
-      plugin.run(store, Box::new(move |accessor, exports| {
+      session.run(Box::new(move |accessor, exports| {
          Box::pin(async move {
             let view = accessor.with(|mut access| access.get().table.push(view))?;
             let borrowed = Resource::new_borrow(view.rep());
@@ -1227,26 +1504,43 @@ pub fn intercept_response(
       if !writes {
          continue;
       }
-      let Ok(replaced) = rx.recv_timeout(crate::discord::TIMEOUT) else {
-         lease.end();
+      let replaced = rx.recv_timeout(crate::discord::TIMEOUT);
+      // A handler that timed out may still run, and its edits stop here.
+      lease.end();
+      let Ok(replaced) = replaced else {
+         // It may still read the tree, or hold its lock, so the next writer
+         // gets one of its own without waiting on it.
+         draft.doc = None;
          continue;
       };
-      let (code, text) = if let Some(replaced) = replaced {
-         (i32::from(replaced.status), replaced.body)
-      } else {
-         let Some(text) = edited(&lease) else {
-            continue;
-         };
-         (status, text)
+      let changed = lock(&doc).changed;
+      let (new_status, text, kept) = match replaced {
+         Some(replaced) => (i32::from(replaced.status), replaced.body, false),
+         None if !changed => continue,
+         None => {
+            let Some(text) = written(&lock(&doc).parsed) else {
+               log::warn!("[{}] dropped a response rewrite nested too deep", session.shared.name);
+               draft.doc = None;
+               continue;
+            };
+            (draft.status, text, true)
+         },
       };
-      if adds_foreign(&plugin, &body, &text) {
-         log::warn!("[{plugin_name}] dropped a response rewrite adding a foreign host");
+      if draft.added_host(&session.shared.permissions, &text).is_some() {
+         log::warn!("[{}] dropped a response rewrite adding a foreign host", session.shared.name);
+         if changed {
+            draft.doc = None;
+         }
          continue;
       }
-      status = code;
-      body = text.into_bytes();
+      if !kept {
+         draft.doc = None;
+      }
+      draft.status = new_status;
+      draft.bytes = Arc::new(text.into_bytes());
    }
-   (status, body)
+   let bytes = Arc::try_unwrap(draft.bytes).unwrap_or_else(|shared| (*shared).clone());
+   (draft.status, bytes)
 }
 
 impl From<crate::store::Cell> for stores::Cell {
@@ -1266,12 +1560,12 @@ impl stores::Host for Guest {}
 
 impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
    async fn sql(
-      _accessor: &Accessor<T, Self>,
+      accessor: &Accessor<T, Self>,
       query: String,
       args: Vec<String>,
    ) -> Result<stores::Rows, String> {
       let files = crate::state().ok_or("the runtime has not started")?.files_dir();
-      off_thread("sunbird-wasm-sql", move || {
+      off_thread(&owner(accessor), move || {
          let found = crate::store::database(&files)
             .and_then(|database| crate::store::query(&database, &query, &args))
             .map_err(|err| err.to_string())?;
@@ -1302,7 +1596,8 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
       accessor: &Accessor<T, Self>,
       request: http::Request,
    ) -> Result<http::Response, http::FetchError> {
-      let permissions = accessor.with(|mut access| Arc::clone(&access.get().plugin.permissions));
+      let plugin = owner(accessor);
+      let permissions = Arc::clone(&plugin.permissions);
       if !permissions.fetch(&request.url) {
          return Err(http::FetchError::BadUrl);
       }
@@ -1321,7 +1616,7 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
          body:    request.body,
          follow_redirects: false,
       };
-      let sent = off_thread("sunbird-wasm-fetch", move || {
+      let sent = off_thread(&plugin, move || {
          crate::fetch::send_within(fetch, |url| permissions.fetch(url))
       })
          .await
@@ -1343,45 +1638,53 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
    }
 }
 
-pub struct Command;
-
-impl commands::Host for Guest {
-   fn register(
+impl native::Host for Guest {
+   fn call(
       &mut self,
-      _tag: u32,
-      _name: String,
-      _description: String,
-      _icon: Option<Icon>,
-   ) -> Result<Resource<Command>, commands::CommandError> {
-      Err(commands::CommandError::NotOnThisPlatform)
+      library: u32,
+      name: String,
+      arg: Vec<u8>,
+   ) -> Result<Option<Vec<u8>>, String> {
+      crate::native::call(&self.plugin.name, library, &name, &arg)
    }
 }
 
-impl commands::HostCommand for Guest {
-   fn drop(&mut self, command: Resource<Command>) -> wasmtime::Result<()> {
-      self.table.delete(command)?;
-      Ok(())
+impl<T: Send> native::HostWithStore<T> for HasSelf<Guest> {
+   async fn load(
+      accessor: &Accessor<T, Self>,
+      url: String,
+      sha256: String,
+   ) -> Result<u32, String> {
+      let plugin = owner(accessor);
+      if !crate::native::allowed(&plugin.name) {
+         return Err("waiting for the user to allow native code".to_owned());
+      }
+      let name = plugin.name.clone();
+      off_thread(&plugin, move || crate::native::load(&name, &url, &sha256))
+         .await
+         .ok_or_else(|| "no thread for the download".to_owned())?
+         .and_then(|id| u32::try_from(id).map_err(|err| err.to_string()))
    }
 }
 
 /// Which mounted node a platform id belongs to.
 struct Mount {
-   plugin: String,
-   store:  u64,
-   tag:    u32,
+   session: Weak<Session>,
+   tag:     u32,
 }
 
 static MOUNTS: Mutex<BTreeMap<u64, Mount>> = Mutex::new(BTreeMap::new());
 
 pub struct Node(pub(crate) Arc<Mutex<NodeData>>);
 
-/// A mounted button, a held shortcut or an open page, which comes down when
-/// dropped.
+/// A mounted button, a held shortcut, an open page or a folder picture, which
+/// comes down when dropped.
 pub enum Mounted {
    Button(u64),
    Shortcut(u64),
    DoubleTap(u64),
    Page(u64),
+   FolderIcon(u64),
 }
 
 impl Mounted {
@@ -1407,11 +1710,16 @@ impl Drop for Mounted {
          },
          Self::DoubleTap(id) => actions::remove_tap(id),
          Self::Page(id) => pages::close(id),
+         Self::FolderIcon(id) => {
+            if let Some(platform) = crate::platform() {
+               platform.unmount(id);
+            }
+         },
       }
    }
 }
 
-/// A [`tweaks`] switch or hidden view a plugin holds.
+/// A `tweaks` switch or hidden view a plugin holds.
 pub struct Held(Holding);
 
 impl Drop for Held {
@@ -1544,16 +1852,186 @@ impl Guest {
    }
 }
 
-fn button_of(component: &ui::Component) -> Option<ButtonSpec> {
-   let ui::Component::Button(button) = component else {
+/// A wasm user panel, and the platform ids its buttons hold until it is drawn
+/// anew.
+pub struct UserPanel {
+   id:      u64,
+   buttons: Vec<PanelButtonId>,
+}
+
+/// A user panel button's tag and the platform id its presses come back as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PanelButtonId {
+   tag: u32,
+   id:  u64,
+}
+
+impl Drop for UserPanel {
+   fn drop(&mut self) {
+      let mut mounts = lock(&MOUNTS);
+      for button in &self.buttons {
+         mounts.remove(&button.id);
+      }
+      drop(mounts);
+      if let Some(platform) = crate::platform() {
+         platform.remove_user_panel(self.id);
+      }
+   }
+}
+
+/// The platform id for each button tag in `tags`. A button keeps the id a
+/// button with its tag held in `held`, so a press on the frame still on
+/// screen means the same thing after a redraw; a tag new to the panel gets
+/// `fresh()`.
+fn button_ids(
+   tags: &[u32],
+   held: &[PanelButtonId],
+   mut fresh: impl FnMut() -> u64,
+) -> Vec<PanelButtonId> {
+   let mut spare = held.to_vec();
+   tags
+      .iter()
+      .map(|&tag| {
+         let kept = spare
+            .iter()
+            .position(|button| button.tag == tag)
+            .map(|at| spare.remove(at).id);
+         PanelButtonId {
+            tag,
+            id: kept.unwrap_or_else(&mut fresh),
+         }
+      })
+      .collect()
+}
+
+impl Guest {
+   /// `panel` as the platform draws it, its buttons with the ids in `ids`.
+   /// An image the plugin has no grant for is left out, and so is such an
+   /// icon, so its button shows its label.
+   fn panel_spec(&self, panel: ui::Panel, ids: &[PanelButtonId]) -> PanelSpec {
+      let buttons = panel
+         .buttons
+         .into_iter()
+         .zip(ids)
+         .map(|(button, &PanelButtonId { id, .. })| {
+            let icon = button
+               .icon
+               .filter(|icon| icon_uri(icon).is_none_or(|uri| self.plugin.permissions.image(uri)));
+            PanelButtonSpec {
+               id,
+               label: button.label,
+               icon: icon.map(IconSpec::from),
+               active: button.active,
+            }
+         })
+         .collect();
+      PanelSpec {
+         image: panel
+            .image
+            .filter(|uri| self.plugin.permissions.image(uri)),
+         title: panel.title,
+         subtitle: panel.subtitle,
+         progress: panel.progress.map(|progress| {
+            ProgressSpec {
+               value: progress.value.clamp(0.0, 1.0),
+               start: progress.start,
+               end:   progress.end,
+            }
+         }),
+         buttons,
+      }
+   }
+
+   /// Draws user panel `held` as `panel`, or hides it with `None`. Buttons
+   /// keep their ids across redraws by tag, and only ids no button holds any
+   /// more are let go.
+   fn show_user_panel(&mut self, held: &Resource<UserPanel>, panel: Option<ui::Panel>) {
+      let Ok(user_panel) = self.table.get(held) else {
+         return;
+      };
+      let (id, before) = (user_panel.id, user_panel.buttons.clone());
+      let tags = panel
+         .as_ref()
+         .map_or_default(|panel| panel.buttons.iter().map(|button| button.tag).collect::<Vec<_>>());
+      let ids = button_ids(&tags, &before, next_id);
+      let mut mounts = lock(&MOUNTS);
+      for &PanelButtonId { tag, id: button } in &ids {
+         mounts.insert(button, Mount {
+            session: self.session.clone(),
+            tag,
+         });
+      }
+      for button in &before {
+         if !ids.iter().any(|kept| kept.id == button.id) {
+            mounts.remove(&button.id);
+         }
+      }
+      drop(mounts);
+      let spec = panel.map(|panel| self.panel_spec(panel, &ids));
+      if let Ok(user_panel) = self.table.get_mut(held) {
+         user_panel.buttons = ids;
+      }
+      if let Some(platform) = crate::platform() {
+         platform.show_user_panel(id, spec.as_ref());
+      }
+   }
+}
+
+impl ui::HostUserPanel for Guest {
+   fn update(&mut self, held: Resource<UserPanel>, panel: Option<ui::Panel>) {
+      self.show_user_panel(&held, panel);
+   }
+
+   fn drop(&mut self, held: Resource<UserPanel>) -> wasmtime::Result<()> {
+      self.table.delete(held)?;
+      Ok(())
+   }
+}
+
+fn button_of(node: &NodeData) -> Option<ButtonSpec> {
+   let ui::Component::Button(button) = &node.component else {
       return None;
    };
+   let menu = node
+      .children
+      .iter()
+      .filter_map(|child| {
+         let child = lock(child);
+         let ui::Component::Toggle(toggle) = &child.component else {
+            return None;
+         };
+         Some(MenuEntry {
+            label: toggle.label.clone(),
+            on:    toggle.on,
+            tag:   child.tag,
+         })
+      })
+      .collect();
    Some(ButtonSpec {
       label:    button.label.clone(),
       icon:     button.icon.clone().map(IconSpec::from),
+      style:    button.style.into(),
       active:   button.active,
       disabled: button.disabled,
+      menu,
    })
+}
+
+/// Redraws the mounted button at or above `tree`, whose dropdown rows come from its children.
+fn update_mounted(tree: &Arc<Mutex<NodeData>>) {
+   let mut at = Some(Arc::clone(tree));
+   while let Some(node) = at {
+      let data = lock(&node);
+      if let Some(id) = data.mounted {
+         let button = button_of(&data);
+         drop(data);
+         if let (Some(button), Some(platform)) = (button, crate::platform()) {
+            platform.update_button(id, &button);
+         }
+         return;
+      }
+      at = data.parent.upgrade();
+   }
 }
 
 pub(crate) const fn refusal(refused: UiRefusal) -> ui::UiError {
@@ -1581,11 +2059,8 @@ impl ui::HostNode for Guest {
          return Err(ui::UiError::WrongKind);
       }
       data.component = component;
-      let mounted = data.mounted.zip(button_of(&data.component));
       drop(data);
-      if let (Some((id, button)), Some(platform)) = (mounted, crate::platform()) {
-         platform.update_button(id, &button);
-      }
+      update_mounted(&tree);
       pages::redraw(&tree);
       Ok(())
    }
@@ -1627,6 +2102,7 @@ impl ui::HostNode for Guest {
          .unwrap_or(data.children.len());
       data.children.insert(at, child);
       drop(data);
+      update_mounted(&parent);
       pages::redraw(&parent);
    }
 
@@ -1641,6 +2117,7 @@ impl ui::HostNode for Guest {
       drop(data);
       if removed {
          lock(&child).parent = Weak::new();
+         update_mounted(&parent);
          pages::redraw(&parent);
       }
    }
@@ -1651,6 +2128,18 @@ impl ui::HostNode for Guest {
       };
       lock(&tree).typed = Some(text);
       pages::redraw(&tree);
+   }
+
+   fn set_code_highlight(&mut self, node: Resource<Node>, enabled: bool) -> Result<(), ui::UiError> {
+      let tree = self.tree(&node)?;
+      let mut data = lock(&tree);
+      if !matches!(&data.component, ui::Component::Text(text) if text.style == ui::TextStyle::Code) {
+         return Err(ui::UiError::WrongKind);
+      }
+      data.highlight = enabled;
+      drop(data);
+      pages::redraw(&tree);
+      Ok(())
    }
 
    fn drop(&mut self, node: Resource<Node>) -> wasmtime::Result<()> {
@@ -1684,23 +2173,24 @@ impl ui::Host for Guest {
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let slot = match slot.as_str() {
          "composer-actions" => MountSlot::ComposerActions,
+         "account-actions" => MountSlot::AccountActions,
          "header-actions" => MountSlot::HeaderActions,
          "server-list" => MountSlot::ServerList,
+         "gif-picker" => MountSlot::GifPicker,
          "settings-page" => return Err(ui::UiError::NotOnThisPlatform),
          _ => return Err(ui::UiError::NotFoundInThisBuild),
       };
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       let tree = self.tree(&root)?;
       let mut node = lock(&tree);
-      let button = button_of(&node.component).ok_or(ui::UiError::NotOnThisPlatform)?;
+      let button = button_of(&node).ok_or(ui::UiError::NotOnThisPlatform)?;
       let id = next_id();
       platform
          .mount_button(&self.plugin.name, slot, id, &button)
          .map_err(refusal)?;
       node.mounted = Some(id);
       lock(&MOUNTS).insert(id, Mount {
-         plugin: self.plugin.name.clone(),
-         store:  self.store,
+         session: self.session.clone(),
          tag:    node.tag,
       });
       drop(node);
@@ -1710,31 +2200,45 @@ impl ui::Host for Guest {
          .map_err(|_| ui::UiError::NotOnThisPlatform)
    }
 
+   fn add_user_panel(
+      &mut self,
+      panel: Option<ui::Panel>,
+   ) -> Result<Resource<UserPanel>, ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .user_panels()
+         .map_err(refusal)?;
+      let held = self
+         .table
+         .push(UserPanel {
+            id:      next_id(),
+            buttons: Vec::new(),
+         })
+         .map_err(|_| ui::UiError::Failed)?;
+      self.show_user_panel(&held, panel);
+      Ok(held)
+   }
+
    fn add_shortcut(
       &mut self,
       tag: u32,
       shortcut: ui::Shortcut,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
-      let key = match shortcut.key.as_bytes() {
-         [key] if key.is_ascii_alphanumeric() => key.to_ascii_uppercase(),
-         _ => return Err(ui::UiError::Invalid),
-      };
-      if !shortcut.ctrl && !shortcut.alt {
+      if shortcut.key.is_empty() || (!shortcut.ctrl && !shortcut.alt) {
          return Err(ui::UiError::Invalid);
       }
       let id = next_id();
       platform
          .add_shortcut(id, ShortcutSpec {
-            key,
+            key: shortcut.key.into(),
             ctrl: shortcut.ctrl,
             shift: shortcut.shift,
             alt: shortcut.alt,
          })
          .map_err(refusal)?;
       lock(&MOUNTS).insert(id, Mount {
-         plugin: self.plugin.name.clone(),
-         store: self.store,
+         session: self.session.clone(),
          tag,
       });
       self
@@ -1744,11 +2248,41 @@ impl ui::Host for Guest {
    }
 
    fn add_double_tap(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      self.add_double_tap_with_modifier(tag, None)
+   }
+
+   fn add_double_tap_with_modifier(
+      &mut self,
+      tag: u32,
+      modifier: Option<ui::TapModifier>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
       let id = next_id();
-      actions::add_tap(id, &self.plugin.name, self.store, tag)?;
+      actions::add_tap(id, self.session.clone(), tag, modifier)?;
       self
          .table
          .push(Mounted::DoubleTap(id))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn set_folder_icon(
+      &mut self,
+      folder: u64,
+      url: String,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      if !web_url(&url) {
+         return Err(ui::UiError::Invalid);
+      }
+      if !self.plugin.permissions.image(&url) {
+         return Err(ui::UiError::Refused);
+      }
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let id = next_id();
+      platform
+         .set_folder_icon(id, folder, &url)
+         .map_err(refusal)?;
+      self
+         .table
+         .push(Mounted::FolderIcon(id))
          .map_err(|_| ui::UiError::Failed)
    }
 
@@ -1797,6 +2331,30 @@ impl ui::Host for Guest {
       self.add_action(tag, action)
    }
 
+   fn add_menu_action(
+      &mut self,
+      tag: u32,
+      target: ui::MenuTarget,
+      action: ui::MenuAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_menu_row(tag, target, action)
+   }
+
+   fn add_gif_action(
+      &mut self,
+      tag: u32,
+      row: ui::Choice,
+   ) -> Result<Resource<crate::wasm::actions::GifAction>, ui::UiError> {
+      self.add_gif_action(tag, row)
+   }
+
+   fn add_completions(
+      &mut self,
+      rows: Vec<ui::Completion>,
+   ) -> Result<Resource<crate::wasm::completions::Completions>, ui::UiError> {
+      self.add_completions(rows)
+   }
+
    fn current_place(&mut self) -> Place {
       place_here()
    }
@@ -1814,7 +2372,33 @@ impl ui::Host for Guest {
 
    fn notify(&mut self, title: String, body: Option<String>, sticky: bool) {
       if let Some(platform) = crate::platform() {
-         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky);
+         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky, None);
+      }
+   }
+
+   fn notify_picture(
+      &mut self,
+      title: String,
+      body: Option<String>,
+      sticky: bool,
+      url: String,
+      shape: ui::PictureShape,
+   ) {
+      let picture = if url.starts_with("https://") && self.plugin.permissions.image(&url) {
+         Some(crate::platform::BannerPicture {
+            url:   &url,
+            round: matches!(shape, ui::PictureShape::Circle),
+         })
+      } else {
+         log::warn!(
+            "[{}] notify: no picture from {}",
+            self.plugin.name,
+            url_host(&url).as_deref().unwrap_or("that URL")
+         );
+         None
+      };
+      if let Some(platform) = crate::platform() {
+         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky, picture);
       }
    }
 
@@ -1847,29 +2431,201 @@ pub(crate) fn place_here() -> Place {
 
 /// Sends a press to the plugin that mounted the button with platform id `id`.
 pub fn pressed(id: u64) {
-   let Some(host) = wasm_host() else {
-      return;
-   };
-   let Some((plugin_name, store, tag)) = lock(&MOUNTS)
+   send_mounted(id, None, UiEvent::Press);
+}
+
+/// A press on the dropdown row of button `id` sending `toggled` to `tag`.
+pub fn menu_toggled(id: u64, tag: u32, on: bool) {
+   send_mounted(id, Some(tag), UiEvent::Toggled(on));
+}
+
+fn send_mounted(id: u64, row: Option<u32>, event: UiEvent) {
+   let Some((session, tag)) = lock(&MOUNTS)
       .get(&id)
-      .map(|mount| (mount.plugin.clone(), mount.store, mount.tag))
+      .and_then(|mount| Some((mount.session.upgrade()?, row.unwrap_or(mount.tag))))
    else {
       return;
    };
-   let Some(plugin) = host.plugin(&plugin_name) else {
-      return;
-   };
    let place = place_here();
-   plugin.run(store, Box::new(move |accessor, exports| {
+   session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
          match exports.ui.as_ref() {
-            Some(handler) => {
-               handler
-                  .call_on_event(accessor, tag, UiEvent::Press, place)
-                  .await
-            },
+            Some(handler) => handler.call_on_event(accessor, tag, event, place).await,
             None => Ok(()),
          }
       })
    }));
+}
+
+#[cfg(test)]
+mod tests {
+   use std::sync::Arc;
+
+   use super::{
+      Draft,
+      Json,
+      Lease,
+      Links,
+      PanelButtonId,
+      Permissions,
+      Vouched,
+      button_ids,
+      remember,
+      written,
+   };
+
+   #[test]
+   fn a_response_writer_never_edits_the_tree_an_observer_reads() {
+      let mut draft = Draft::new(200, br#"{"content":"hi"}"#.to_vec());
+      let seen = draft.doc(false);
+      assert!(seen.is_json);
+      let second = draft.doc(false);
+      assert!(Arc::ptr_eq(&seen.doc, &second.doc), "observers share it");
+      let writer = draft.doc(true);
+      assert!(
+         !Arc::ptr_eq(&seen.doc, &writer.doc),
+         "a writer after them gets a copy"
+      );
+      let writer_ptr = Arc::as_ptr(&writer.doc);
+      drop(writer);
+      assert_eq!(
+         writer_ptr,
+         Arc::as_ptr(&draft.doc(true).doc),
+         "unretained writers share it"
+      );
+      let mut draft = Draft::new(200, b"not json".to_vec());
+      assert!(!draft.doc(true).is_json);
+   }
+
+   #[test]
+   fn a_finished_response_writer_keeps_its_snapshot() {
+      let mut draft = Draft::new(200, br#"{"content":"accepted"}"#.to_vec());
+      let first = Lease::new(&draft.doc(true).doc, true);
+      let retained = first.root();
+      first.end();
+      drop(first);
+
+      let next = Lease::new(&draft.doc(true).doc, true);
+      next
+         .root()
+         .edit(|object| {
+            object.insert("content".to_owned(), Json::from("pending"));
+         })
+         .expect("live writer");
+      assert_eq!(
+         retained.to_json().as_deref(),
+         Some(r#"{"content":"accepted"}"#)
+      );
+      assert_eq!(
+         next.root().to_json().as_deref(),
+         Some(r#"{"content":"pending"}"#)
+      );
+   }
+
+   #[test]
+   fn gateway_links_only_vouch_for_surviving_members() {
+      let before = r#"{"nested":{"value":"https://old.example","value":["https://kept.example"]}}"#;
+      let permissions = Permissions::Declared(std::collections::BTreeSet::new());
+      let mut vouched = Vouched::default();
+      assert!(
+         vouched
+            .gateway_added(&permissions, before, r#""https://old.example""#)
+            .is_some()
+      );
+      assert!(
+         vouched
+            .gateway_added(&permissions, before, r#""https://kept.example""#)
+            .is_none()
+      );
+   }
+
+   #[test]
+   fn urls_a_plugin_fetched_from_discord_vouch_for_its_rewrite() {
+      let before = r#"[{"content":"https://discord.com/old"}]"#;
+      let after = r#"[{"content":"https://refill.example/page"}]"#;
+      let permissions = Permissions::Declared(std::collections::BTreeSet::new());
+      let mut vouched = Vouched::default();
+      assert!(
+         vouched.gateway_added(&permissions, before, after).is_some(),
+         "a host nothing from Discord carried is refused"
+      );
+      remember(&Links::scan(
+         r#"[{"content":"https://refill.example/page"}]"#,
+      ));
+      let mut vouched = Vouched::default();
+      assert!(vouched.gateway_added(&permissions, before, after).is_none());
+      let mut vouched = Vouched::default();
+      assert!(
+         vouched
+            .gateway_added(
+               &permissions,
+               before,
+               r#"[{"content":"https://refill.example/other"}]"#
+            )
+            .is_some(),
+         "only the exact URL Discord sent is vouched for"
+      );
+   }
+
+   /// A refused rewrite goes back to the accepted text by parsing it, which
+   /// gives the hooks after it the tree that text was written from.
+   #[test]
+   fn a_tree_parses_back_from_its_text() {
+      let tree = serde_json::json!({
+         "big": u64::MAX,
+         "small": i64::MIN,
+         "float": 0.1,
+         "huge": 1e300,
+         "negative_zero": -0.0,
+         "text": "\u{0}\u{1f}\"\\/\u{2028}\u{1f600}",
+         "nested": [{"id": "1", "list": [], "map": {}}, null, true],
+      });
+      let back = serde_json::from_str::<Json>(&tree.to_string()).expect("JSON");
+      assert_eq!(back, tree);
+      assert_eq!(back.to_string(), tree.to_string());
+      assert_eq!(written(&tree), Some(tree.to_string()));
+   }
+
+   #[test]
+   fn the_depth_check_matches_serde_json() {
+      for depth in [126, 127] {
+         let text = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+         let tree = serde_json::from_str::<Json>(&text).expect("parses");
+         assert_eq!(written(&tree).as_deref(), Some(text.as_str()), "{depth} levels");
+      }
+      let mut tree = Json::Null;
+      for _ in 0..128 {
+         tree = Json::Array(vec![tree]);
+      }
+      let text = tree.to_string();
+      assert!(serde_json::from_str::<Json>(&text).is_err());
+      assert_eq!(written(&tree), None);
+   }
+
+   fn ids(pairs: &[(u32, u64)]) -> Vec<PanelButtonId> {
+      pairs.iter().map(|&(tag, id)| PanelButtonId { tag, id }).collect()
+   }
+
+   #[test]
+   fn buttons_keep_their_ids_across_redraws() {
+      let mut next = 100;
+      let mut fresh = || {
+         next += 1;
+         next
+      };
+      let held = button_ids(&[0, 1, 2, 3], &[], &mut fresh);
+      assert_eq!(held, ids(&[(0, 101), (1, 102), (2, 103), (3, 104)]));
+      // Redrawn the same, every button keeps its id.
+      assert_eq!(button_ids(&[0, 1, 2, 3], &held, &mut fresh), held);
+      // A button gone doesn't hand its id to the one after it.
+      assert_eq!(
+         button_ids(&[1, 2, 3], &held, &mut fresh),
+         ids(&[(1, 102), (2, 103), (3, 104)])
+      );
+      // A new tag gets a new id, and repeated tags each keep one.
+      assert_eq!(
+         button_ids(&[5, 0, 0], &ids(&[(0, 101), (0, 107)]), &mut fresh),
+         ids(&[(5, 105), (0, 101), (0, 107)])
+      );
+   }
 }

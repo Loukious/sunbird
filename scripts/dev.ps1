@@ -4,7 +4,7 @@ Fast build, patch, install, hot-reload, and live debug CLI for Phoenix Unlock.
 
 .EXAMPLE
 .\scripts\dev.ps1                     # Fast dev-fast Rust build + patch + install + launch
-.\scripts\dev.ps1 -Release            # Release build + update web/plugins/libphoenix-arm64.so + install
+.\scripts\dev.ps1 -Release            # Release build + update web/plugins/libphoenix-android-arm64.so + install
 .\scripts\dev.ps1 -SkipBuild          # Bundle plugins + patch + install (no Rust compile)
 .\scripts\dev.ps1 -HotReload taptap   # Bundle & hot-reload one plugin over ADB (<0.5s)
 .\scripts\dev.ps1 -Logs               # Print live logs from 127.0.0.1:4242
@@ -18,6 +18,7 @@ Fast build, patch, install, hot-reload, and live debug CLI for Phoenix Unlock.
 .\scripts\dev.ps1 -Desktop -Events MESSAGE  # Gateway events, Discord's API requests and native hook hits on desktop
 .\scripts\dev.ps1 -Desktop -Eval "phoenix.native.strings('MESSAGE_CREATE')"
 .\scripts\dev.ps1 -Sigscan strings "some text"   # Offline Discord.exe lookups: check, strings, refs, dis
+.\scripts\dev.ps1 -Pr 470             # Run a PR's CI-built Windows loader in Desktop Phoenix (no local build)
 #>
 [CmdletBinding()]
 param(
@@ -38,6 +39,7 @@ param(
    [switch]$Tree,
    [switch]$Clear,
    [switch]$Sigscan,
+   [int]$Pr,
    [Parameter(Position = 0)]
    [string]$Arg,
    [Parameter(Position = 1, ValueFromRemainingArguments = $true)]
@@ -130,15 +132,26 @@ if ($Sigscan) {
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
    $app = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app"
    $names = "Discord.exe", "DiscordDevelopment.exe", "DiscordCanary.exe", "DiscordPTB.exe"
+   $exe = $null
    $manifest = Join-Path $app "discord-packaging.json"
    if (Test-Path -LiteralPath $manifest -PathType Leaf) {
       try {
          $packaged = (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).runtime_executable
-         if ($packaged -in $names) { $names = @($packaged) + $names }
+         if ($packaged -in $names) {
+            $candidate = Join-Path $app $packaged
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $exe = $candidate }
+         }
       } catch [System.ArgumentException] {}
    }
-   $exe = $names | ForEach-Object { Join-Path $app $_ } |
-      Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+   if (-not $exe) {
+      # FileVersionRaw truncates the version's parts to 16 bits.
+      $exe = $names | ForEach-Object { Get-Item -LiteralPath (Join-Path $app $_) -ErrorAction SilentlyContinue } |
+         Sort-Object {
+            $parsed = $null
+            $text = "$($_.VersionInfo.FileVersion)".Trim() -split '\s+' | Select-Object -First 1
+            if ([version]::TryParse($text, [ref]$parsed)) { $parsed } else { $_.VersionInfo.FileVersionRaw }
+         }, Name | Select-Object -Last 1 -ExpandProperty FullName
+   }
    if (-not $exe) { throw "Discord Phoenix is not installed in $app" }
    $sigscanArgs = @($exe)
    if ($Arg) { $sigscanArgs += $Arg }
@@ -188,6 +201,32 @@ if ($HotReload) {
    exit 0
 }
 
+# A PR's loader and injector from the Windows CI job, run with the installed
+# plugins. Only the run for the PR's current head counts, so a push after review
+# can't swap in a binary nobody read.
+if ($Pr) {
+   $repo = "sunbird-tools/sunbird"
+   $head = gh pr view $Pr --repo $repo --json headRefOid -q .headRefOid
+   if (-not $head) { throw "PR $Pr not found" }
+   $run = gh run list --repo $repo --workflow ci.yml --commit $head --limit 1 --json databaseId -q ".[0].databaseId"
+   if (-not $run) { throw "no CI run for $head yet (a fork's first run may need approval)" }
+   # One folder per run: a run's artifact never changes, and the running
+   # Discord may hold an earlier download's DLL open.
+   $outDir = Join-Path $TargetDir "pr\$run"
+   if (-not (Test-Path (Join-Path $outDir "phoenix.dll"))) {
+      gh run download $run --repo $repo -n windows-x86_64-ci -D $outDir
+      if ($LASTEXITCODE -ne 0) { throw "no windows-x86_64-ci artifact in run $run (still building?)" }
+   }
+   Write-Host "PR $Pr at $($head.Substring(0, 8)), CI run $run"
+   Get-Process Discord -ErrorAction SilentlyContinue |
+      Where-Object { $_.Path -like "*DiscordPhoenix*" } |
+      Stop-Process -Force
+   Start-Sleep -Milliseconds 500
+   $env:SUNBIRD_DEVTOOLS = "1"
+   & (Join-Path $outDir "phoenix-inject.exe") (Join-Path $outDir "phoenix.dll")
+   exit $LASTEXITCODE
+}
+
 # Desktop Phoenix: build the loader and injector, copy plugins to its home and
 # restart Discord through the injector.
 if ($Desktop) {
@@ -207,9 +246,23 @@ if ($Desktop) {
          }
          $env:PATH = "$tools;$env:PATH"
          if (-not (Get-Command gcc.exe -ErrorAction SilentlyContinue) -and (Test-Path "C:\Program Files\Git\mingw64\bin\gcc.exe")) {
+            # Newer Git for Windows keeps gcc's libiconv and libwinpthread only
+            # beside cc1, so gcc.exe fails to start (0xc0000135) without it.
             $env:PATH = "$env:PATH;C:\Program Files\Git\mingw64\bin"
+            Get-ChildItem "C:\Program Files\Git\mingw64\libexec\gcc\x86_64-w64-mingw32" -Directory -ErrorAction SilentlyContinue |
+               ForEach-Object { $env:PATH = "$env:PATH;$($_.FullName)" }
          }
+         # wasm-opt for the plugin bundler.
+         $buildBin = Join-Path (Split-Path $TargetDir -Parent) "bin"
+         if (Test-Path $buildBin) { $env:PATH = "$buildBin;$env:PATH" }
          $env:CARGO_TARGET_DIR = $TargetDir
+         # A running Phoenix maps the DLL, so cargo can't replace it, but Windows
+         # lets a mapped file be renamed.
+         $dll = Join-Path $TargetDir "$profileName\phoenix.dll"
+         if (Test-Path $dll) {
+            Remove-Item "$dll.old" -Force -ErrorAction SilentlyContinue
+            Move-Item $dll "$dll.old" -Force -ErrorAction SilentlyContinue
+         }
          Write-Host "Building phoenix-loader and phoenix-inject (windows, profile=$profileName)..."
          $cargoArgs = @("+stable-x86_64-pc-windows-gnu", "build", "-p", "phoenix-loader", "-p", "phoenix-inject")
          if ($Release) { $cargoArgs += "--release" } else { $cargoArgs += @("--profile", "dev-fast") }
@@ -283,8 +336,8 @@ try {
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       if ($Release) {
-         Copy-Item $soPath (Join-Path $RepoRoot "web\plugins\libphoenix-arm64.so") -Force
-         Write-Host "Updated web/plugins/libphoenix-arm64.so"
+         Copy-Item $soPath (Join-Path $RepoRoot "web\plugins\libphoenix-android-arm64.so") -Force
+         Write-Host "Updated web/plugins/libphoenix-android-arm64.so"
       }
    }
 
@@ -292,7 +345,7 @@ try {
    node web/tools/bundle-plugins.ts
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-   $loader = if (Test-Path $soPath) { $soPath } else { Join-Path $RepoRoot "web\plugins\libphoenix-arm64.so" }
+   $loader = if (Test-Path $soPath) { $soPath } else { Join-Path $RepoRoot "web\plugins\libphoenix-android-arm64.so" }
    $plugins = (Get-Content (Join-Path $RepoRoot "web\plugins\index.json") -Raw | ConvertFrom-Json) |
       Where-Object { $_.name -ne "example" } |
       ForEach-Object { Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' } | ForEach-Object { "--plugin"; $_.Path } }

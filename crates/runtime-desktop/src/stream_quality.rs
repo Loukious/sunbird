@@ -160,7 +160,7 @@ pub fn video_available() -> bool {
 
 fn install_sender(image: &Image<'static>) -> Result<(), String> {
    let found = desktop_stream_quality::native_send(image)?;
-   let attach = |addr, entry: phoenix_sigs::desktop::Prologue, detour| {
+   let attach = |addr, entry: phoenix_sigs::Prologue, detour| {
       // SAFETY: both functions are installed before the sender starts.
       unsafe { image.hook_verified_entry(addr, entry.pattern, entry.len, detour) }
          .map_err(|err| err.to_string())

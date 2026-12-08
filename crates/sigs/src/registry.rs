@@ -22,17 +22,39 @@ use crate::{
 const SEED: &str = "MESSAGE_CREATE";
 /// Seeds the walk over the session/domain reducers (`READY_SUPPLEMENTAL`,
 /// `RESUMED`, etc.) whose slice sits separately from the main registry or
-/// domain table.
+/// domain table. On Windows that slice is one domain of a second descriptor
+/// table, which is walked whole.
 const DOMAIN_SEED: &str = "READY_SUPPLEMENTAL";
 /// An event every client handles. macOS Phoenix keeps it, with others, in a
 /// flat table apart from the domain tables, which is walked only when the
 /// walks above miss it.
 const SPLIT_SEED: &str = "MESSAGE_UPDATE";
-const STRIDE: usize = 3 * size_of::<usize>();
-/// Stride of a `libdiscord` domain reducer descriptor:
-/// `{domain_name_ptr, domain_name_len, domain_id, slice_ptr, slice_len}`.
-const DOMAIN_STRIDE: usize = 5 * size_of::<usize>();
 const MAX_NAME: usize = 64;
+
+/// The layouts of a `libdiscord` domain reducer descriptor.
+#[derive(Clone, Copy)]
+enum Descriptor {
+   /// `{domain_name_ptr, domain_name_len, domain_id, slice_ptr, slice_len}`,
+   /// the table holding [`SEED`].
+   WithId,
+   /// `{domain_name_ptr, domain_name_len, slice_ptr, slice_len}`, Windows'
+   /// table holding the [`DOMAIN_SEED`] slice along with `settings`
+   /// (`USER_SETTINGS_PROTO_UPDATE`), `soundboard`, `stickers` and others.
+   WithoutId,
+}
+
+impl Descriptor {
+   const fn words(self) -> usize {
+      match self {
+         Self::WithId => 5,
+         Self::WithoutId => 4,
+      }
+   }
+
+   const fn slice_word(self) -> usize {
+      self.words() - 2
+   }
+}
 
 #[derive(Debug, flub::Error)]
 pub enum Error {
@@ -68,11 +90,12 @@ pub struct GatewayEntry {
    pub handler: usize,
 }
 
-/// The target's gateway registry, walked from [`SEED`].
+/// The target's gateway registry, walked from `SEED`.
 ///
 /// The walk crosses either a flat `{name_ptr, name_len, handler}` table
 /// (Android) or `libdiscord`'s 40-byte per-domain descriptor table (Desktop),
-/// plus any separate [`DOMAIN_SEED`] slice (`READY_SUPPLEMENTAL`, etc.).
+/// plus any separate `DOMAIN_SEED` slice (`READY_SUPPLEMENTAL`, etc.), or the
+/// whole 32-byte descriptor table holding it (Windows).
 #[derive(Default)]
 pub struct GatewayRegistry {
    entries: Vec<GatewayEntry>,
@@ -83,13 +106,22 @@ impl GatewayRegistry {
    pub fn locate(image: &Image<'_>) -> Result<Self, Error> {
       let mut entries = locate_primary(image)?;
       match walk_flat(image, DOMAIN_SEED) {
-         Ok(domain) => merge_entries(&mut entries, domain),
+         Ok(domain) => {
+            let table = session_table(image, &domain);
+            merge_entries(&mut entries, domain);
+            if let Some(table) = table {
+               merge_entries(&mut entries, table);
+            }
+         },
          Err(Error::NotFound { .. }) => {},
          Err(err) => return Err(err),
       }
 
-      if !entries.iter().any(|entry| entry.name == SPLIT_SEED) {
-         for split in walk_split(image) {
+      // Windows build 2383 dispatches through a second copy of the table that
+      // names events through its own strings, so every copy's slots are swapped.
+      let split_only = !entries.iter().any(|entry| entry.name == SPLIT_SEED);
+      for split in walk_split(image) {
+         if split_only {
             // macOS dispatches MESSAGE_CREATE through the split table, whose
             // handler differs from the domain table's, which never runs.
             entries.retain(|known| {
@@ -97,8 +129,8 @@ impl GatewayRegistry {
                   .iter()
                   .any(|entry| entry.name == known.name && entry.handler != known.handler)
             });
-            merge_entries(&mut entries, split);
          }
+         merge_entries(&mut entries, split);
       }
 
       Ok(Self::from_entries(entries))
@@ -163,7 +195,10 @@ impl GatewayRegistry {
          if start != handler {
             continue;
          }
-         for word in stored_results(&op::decode(image, isa, start, end), isa) {
+         // A handler that also returns an `Err` stores that tag too, so only
+         // handlers storing one constant vote.
+         let mut words = stored_results(&op::decode(image, isa, start, end), isa).into_iter();
+         if let (Some(word), None) = (words.next(), words.next()) {
             *votes.entry(word).or_default() += 1;
          }
       }
@@ -181,12 +216,12 @@ impl GatewayRegistry {
 
 /// The distinct pointer-sized constants `steps` store at offset 0 of the value
 /// the hidden return pointer points at, following the pointer through moves
-/// and stack spills.
+/// and spills to the stack or to slots off a frame register like `rbp`.
 fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
    let width = if matches!(isa, Isa::Thumb2) { 4 } else { 8 };
    let sp = isa.sp();
    let mut sret = HashSet::from([isa.sret()]);
-   let mut spilled = HashSet::<isize>::new();
+   let mut spilled = HashSet::<(Reg, isize)>::new();
    let mut imms = HashMap::<Reg, u64>::new();
    let mut words = HashSet::new();
    let forget = |reg: Reg, sret: &mut HashSet<Reg>, imms: &mut HashMap<Reg, u64>| {
@@ -196,6 +231,7 @@ fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
    for step in steps {
       sret.retain(|&reg| step.writes & 1 << reg == 0);
       imms.retain(|&reg, _| step.writes & 1 << reg == 0);
+      spilled.retain(|&(base, _)| base == sp || step.writes & 1 << base == 0);
       match step.op {
          Op::Imm { reg, value } => {
             sret.remove(&reg);
@@ -216,11 +252,11 @@ fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
             base,
             offset,
             size,
-         } if base == sp && size == width => {
+         } if size == width && !sret.contains(&base) => {
             if sret.contains(&reg) {
-               spilled.insert(offset);
+               spilled.insert((base, offset));
             } else {
-               spilled.remove(&offset);
+               spilled.remove(&(base, offset));
             }
          },
          Op::Store {
@@ -248,7 +284,7 @@ fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
             size,
          } => {
             forget(reg, &mut sret, &mut imms);
-            if base == sp && size == width && spilled.contains(&offset) {
+            if size == width && spilled.contains(&(base, offset)) {
                sret.insert(reg);
             }
          },
@@ -285,7 +321,7 @@ fn locate_primary(image: &Image<'_>) -> Result<Vec<GatewayEntry>, Error> {
    let mut all_domains = true;
    for &(slot, _) in &seeds {
       let slice_start = walk_slice_start(image, slot);
-      let Some(found) = walk_domains_from_slice(image, slice_start) else {
+      let Some(found) = walk_domains_from_slice(image, slice_start, Descriptor::WithId) else {
          all_domains = false;
          break;
       };
@@ -380,9 +416,9 @@ fn walk_flat(image: &Image<'_>, seed: &'static str) -> Result<Vec<GatewayEntry>,
    }
 }
 
-/// Every flat table holding [`SPLIT_SEED`]. macOS keeps two copies of it,
-/// each naming the event through its own copy of the string, and dispatches
-/// `MESSAGE_DELETE` through the second.
+/// Every flat table holding [`SPLIT_SEED`]. macOS and Windows keep two copies,
+/// each naming the event through its own copy of the string, and dispatch
+/// through the second.
 fn walk_split(image: &Image<'_>) -> Vec<Vec<GatewayEntry>> {
    let ptr_size = image.pointer_width;
    let mut slots = image
@@ -403,49 +439,91 @@ fn walk_split(image: &Image<'_>) -> Vec<Vec<GatewayEntry>> {
       .collect()
 }
 
-/// Checks whether `slice_start` is referenced by a 5-word `libdiscord` domain
-/// descriptor `{name_ptr, name_len, domain_id, slice_ptr, slice_len}` and, if
-/// so, walks the entire contiguous domain table.
-fn walk_domains_from_slice(image: &Image<'_>, slice_start: usize) -> Option<Vec<GatewayEntry>> {
-   let ptr_size = image.pointer_width;
-   let domain_stride = 5 * ptr_size;
-   let slice_field = 3 * ptr_size;
+/// The [`Descriptor::WithoutId`] table holding the [`DOMAIN_SEED`] record
+/// that `domain` (its flat walk) found. The flat walk can run into the slice
+/// before the session one, so each record up to the seed is tried as the
+/// slice start, and a table counts only if it holds the seed's own slot.
+fn session_table(image: &Image<'_>, domain: &[GatewayEntry]) -> Option<Vec<GatewayEntry>> {
+   let seed = domain.iter().find(|entry| entry.name == DOMAIN_SEED)?;
+   let seed_slot = *seed.slots.first()?;
+   domain
+      .iter()
+      .filter_map(|entry| entry.slots.first().copied())
+      .filter(|&slot| slot <= seed_slot)
+      .filter_map(|slot| walk_domains_from_slice(image, slot, Descriptor::WithoutId))
+      .find(|table| {
+         table
+            .iter()
+            .any(|entry| entry.name == DOMAIN_SEED && entry.slots.contains(&seed_slot))
+      })
+}
 
-   let anchor = image
+/// Walks every whole `libdiscord` domain table, laid out as `layout`, with a
+/// descriptor pointing at `slice_start`. A table counts once it has two
+/// domains, so a lone descriptor that happens to point there is skipped.
+/// Desktop builds can hold duplicate copies of a table, which merge.
+fn walk_domains_from_slice(
+   image: &Image<'_>,
+   slice_start: usize,
+   layout: Descriptor,
+) -> Option<Vec<GatewayEntry>> {
+   let ptr_size = image.pointer_width;
+   let domain_stride = layout.words() * ptr_size;
+   let slice_field = layout.slice_word() * ptr_size;
+
+   let mut starts = image
       .pointers_to(slice_start)
       .into_iter()
       .filter_map(|ptr_slot| ptr_slot.checked_sub(slice_field))
-      .find(|&desc| domain_entries(image, desc).is_some())?;
-
-   let mut first = anchor;
-   while let Some(prev) = first.checked_sub(domain_stride)
-      && domain_entries(image, prev).is_some()
-   {
-      first = prev;
-   }
+      .filter(|&desc| domain_entries(image, desc, layout).is_some())
+      .map(|mut first| {
+         while let Some(prev) = first.checked_sub(domain_stride)
+            && domain_entries(image, prev, layout).is_some()
+         {
+            first = prev;
+         }
+         first
+      })
+      .collect::<Vec<_>>();
+   starts.sort_unstable();
+   starts.dedup();
 
    let mut out = Vec::new();
-   let mut domains = 0usize;
-   let mut cur = first;
-   while let Some(slice_entries) = domain_entries(image, cur) {
-      domains += 1;
-      merge_entries(&mut out, slice_entries);
-      cur += domain_stride;
+   for first in starts {
+      let mut table = Vec::new();
+      let mut domains = 0usize;
+      let mut cur = first;
+      while let Some(slice_entries) = domain_entries(image, cur, layout) {
+         domains += 1;
+         merge_entries(&mut table, slice_entries);
+         cur += domain_stride;
+      }
+      if domains >= 2 {
+         merge_entries(&mut out, table);
+      }
    }
-   (domains >= 2 && !out.is_empty()).then_some(out)
+   (!out.is_empty()).then_some(out)
 }
 
-/// Parses one `libdiscord` domain descriptor at `addr`:
-/// `{name_ptr, name_len, domain_id, slice_ptr, slice_len}`.
-fn domain_entries(image: &Image<'_>, addr: usize) -> Option<Vec<GatewayEntry>> {
+/// Parses one `libdiscord` domain descriptor at `addr`, laid out as `layout`.
+fn domain_entries(image: &Image<'_>, addr: usize, layout: Descriptor) -> Option<Vec<GatewayEntry>> {
    let ptr_size = image.pointer_width;
    let name_ptr = image.read_usize(addr)?;
    let name_len = image.read_usize(addr + ptr_size)?;
-   let domain_id = image.read_usize(addr + 2 * ptr_size)?;
-   let slice_ptr = image.read_usize(addr + 3 * ptr_size)?;
-   let slice_len = image.read_usize(addr + 4 * ptr_size)?;
+   let known_id = match layout {
+      Descriptor::WithId => image.read_usize(addr + 2 * ptr_size)? <= 1024,
+      Descriptor::WithoutId => true,
+   };
+   let slice = addr + layout.slice_word() * ptr_size;
+   let slice_ptr = image.read_usize(slice)?;
+   let slice_len = image.read_usize(slice + ptr_size)?;
 
-   if !(1..=MAX_NAME).contains(&name_len) || domain_id > 1024 || slice_len > 256 {
+   // The hooks swap handlers through these slots as aligned words.
+   if !(1..=MAX_NAME).contains(&name_len)
+      || !known_id
+      || slice_len > 256
+      || slice_ptr % ptr_size != 0
+   {
       return None;
    }
    let name = image.read(name_ptr, name_len)?;
@@ -489,7 +567,5 @@ fn table_entries(image: &Image<'_>, key: &str, field: usize) -> Vec<(usize, usiz
          break;
       }
    }
-   // Keep compile-time constants referenced on 64-bit targets.
-   let _ = (STRIDE, DOMAIN_STRIDE);
    out
 }
