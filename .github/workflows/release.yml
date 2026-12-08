@@ -19,6 +19,8 @@ jobs:
       # ci.yml's fresh job cancels its own run when the branch is gone.
       actions: write
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
+    with:
+      skip_ios: ${{ github.repository == 'Loukious/sunbird' }}
 
   prepare:
     if: github.repository != 'Loukious/sunbird'

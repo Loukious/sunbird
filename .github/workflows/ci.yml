@@ -4,6 +4,11 @@ on:
   merge_group:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      skip_ios:
+        description: Skip the iOS build when the caller publishes a Windows-only release.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -73,7 +78,7 @@ jobs:
   ios:
     name: iOS
     needs: fresh
-    if: ${{ !cancelled() && needs.fresh.result != 'failure' }}
+    if: ${{ !cancelled() && needs.fresh.result != 'failure' && !inputs.skip_ios }}
     uses: ./.github/workflows/ios.yml # zizmor: ignore[self-repository]
     with:
       artifact: ${{ github.event_name == 'merge_group' }}
