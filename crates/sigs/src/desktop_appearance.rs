@@ -46,6 +46,9 @@ pub const ICON_ROW_WORDS: usize = 5;
 
 pub struct Theme {
    pub resolve:       usize,
+   /// The click on a preset. It saves to the account with Nitro, and goes on
+   /// to `commit_local` without.
+   pub pick:          usize,
    pub clear:         usize,
    pub commit_local:  usize,
    pub build_palette: usize,
@@ -119,17 +122,36 @@ pub fn themes(image: &Image<'_>, mana: &ManaTheme) -> Found<Theme> {
    let lookup = call(image, site + 6).ok_or("missing preset lookup")?;
    let gradients = gradient_table(image, lookup).ok_or("appearance gradient table changed")?;
    let commit_local = local_theme_commit(image, lookup)?;
+   let pick = preset_pick(image, lookup)?;
    let palette = one("appearance gradient palette", &image.scan(PALETTE))?;
    let build_palette = entry(image, palette, THEME_PROLOGUE)?;
    let clear = entry(image, one("base theme selection", &image.scan(CLEAR))?, CLEAR_THEME_PROLOGUE)?;
    Ok(Theme {
       resolve,
+      pick,
       clear,
       commit_local,
       build_palette,
       publish: mana.set_global,
       gradients,
    })
+}
+
+fn preset_pick(image: &Image<'_>, lookup: usize) -> Found<usize> {
+   // Asks for the Nitro perk, then finds the preset by its number.
+   const PICK: Pattern = Pattern::new(
+      "E8 ?? ?? ?? ?? 41 89 C4 89 F9 E8 ?? ?? ?? ?? 48 85 C0 74 ?? 31 C9 80 78 60 00",
+   );
+   // The local commit runs only without the perk.
+   const BRANCH: Pattern = Pattern::new("45 84 E4 74 ?? 4C 89 F9 E8 ?? ?? ?? ??");
+   let sites = image
+      .scan(PICK)
+      .into_iter()
+      .filter(|&site| call(image, site + 10) == Some(lookup))
+      .collect::<Vec<_>>();
+   let pick = entry(image, one("appearance preset pick", &sites)?, THEME_PROLOGUE)?;
+   one("appearance preset branch", &BRANCH.find_in(body(image, pick)?))?;
+   Ok(pick)
 }
 
 fn local_theme_commit(image: &Image<'_>, lookup: usize) -> Found<usize> {

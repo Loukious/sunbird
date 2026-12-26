@@ -38,6 +38,7 @@ const PLUGIN: &str = "fakenitro";
 type ResolveTheme = unsafe extern "C" fn(*mut u8, *const u8, *const u8, u8, u8) -> *mut u8;
 type BuildPalette = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
 type CommitLocalTheme = unsafe extern "C" fn(*const u8, usize, usize, *mut u8);
+type PickTheme = unsafe extern "C" fn(*mut u8, u32, u8, usize, *mut u8);
 type ClearTheme = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut u8);
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -50,6 +51,7 @@ struct Choices {
 static RESOLVE: OnceLock<ResolveTheme> = OnceLock::new();
 static BUILD_PALETTE: OnceLock<BuildPalette> = OnceLock::new();
 static COMMIT_LOCAL: OnceLock<CommitLocalTheme> = OnceLock::new();
+static PICK: OnceLock<PickTheme> = OnceLock::new();
 static CLEAR: OnceLock<ClearTheme> = OnceLock::new();
 static THEMES: OnceLock<Vec<Gradient>> = OnceLock::new();
 static THEME: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -156,6 +158,12 @@ fn install_themes(image: &Image<'static>, found: desktop_appearance::Theme) -> R
       commit_local_theme as *const () as usize,
    )?;
    let _ = COMMIT_LOCAL.set(unsafe { std::mem::transmute::<usize, CommitLocalTheme>(commit) });
+   let pick = hook(
+      found.pick,
+      desktop_appearance::THEME_PROLOGUE,
+      pick_theme as *const () as usize,
+   )?;
+   let _ = PICK.set(unsafe { std::mem::transmute::<usize, PickTheme>(pick) });
    let clear = hook(
       found.clear,
       desktop_appearance::CLEAR_THEME_PROLOGUE,
@@ -211,6 +219,14 @@ fn forget_theme() {
          choices.theme = None;
       });
    }
+}
+
+/// An account with Nitro keeps its pick itself, so the saved one must not stay
+/// over it. Without Nitro the original commits the new pick locally.
+extern "C" fn pick_theme(host: *mut u8, number: u32, kind: u8, source: usize, app: *mut u8) {
+   forget_theme();
+   // SAFETY: forwards the click on a preset.
+   unsafe { PICK.wait()(host, number, kind, source, app) };
 }
 
 extern "C" fn clear_theme(host: *mut u8, name: *const u8, len: usize, app: *mut u8) {
