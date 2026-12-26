@@ -37,10 +37,6 @@ const PLUGIN: &str = "fakenitro";
 
 type ResolveTheme = unsafe extern "C" fn(*mut u8, *const u8, *const u8, u8, u8) -> *mut u8;
 type BuildPalette = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
-type PublishTheme = unsafe extern "C" fn(*mut u8, *mut u8);
-type PublishWindowTheme = unsafe extern "C" fn(usize, *mut u8, *mut u8);
-type ApplyGradient = unsafe extern "C" fn(*const u8, *mut u8);
-type SetBaseTheme = unsafe extern "C" fn(u32, *mut u8);
 type CommitLocalTheme = unsafe extern "C" fn(*const u8, usize, usize, *mut u8);
 type ClearTheme = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut u8);
 
@@ -53,10 +49,6 @@ struct Choices {
 
 static RESOLVE: OnceLock<ResolveTheme> = OnceLock::new();
 static BUILD_PALETTE: OnceLock<BuildPalette> = OnceLock::new();
-static PUBLISH: OnceLock<PublishTheme> = OnceLock::new();
-static PUBLISH_WINDOW: OnceLock<PublishWindowTheme> = OnceLock::new();
-static APPLY_GRADIENT: OnceLock<ApplyGradient> = OnceLock::new();
-static SET_BASE: OnceLock<SetBaseTheme> = OnceLock::new();
 static COMMIT_LOCAL: OnceLock<CommitLocalTheme> = OnceLock::new();
 static CLEAR: OnceLock<ClearTheme> = OnceLock::new();
 static THEMES: OnceLock<Vec<Gradient>> = OnceLock::new();
@@ -132,6 +124,9 @@ fn save(edit: impl FnOnce(&mut Choices)) {
 }
 
 fn install_themes(image: &Image<'static>, found: desktop_appearance::Theme) -> Result<(), String> {
+   if !crate::mana_theme::share_publisher(found.publish, THEME_STATE_SIZE, apply_saved_gradient) {
+      return Err("ManaTheme publishers unavailable".into());
+   }
    let selected = choices()
       .theme
       .as_ref()
@@ -151,42 +146,13 @@ fn install_themes(image: &Image<'static>, found: desktop_appearance::Theme) -> R
    let _ = RESOLVE.set(unsafe { std::mem::transmute::<usize, ResolveTheme>(resolve) });
    let build_palette = hook(
       found.build_palette,
-      desktop_appearance::BUILD_PALETTE_PROLOGUE,
+      desktop_appearance::THEME_PROLOGUE,
       build_local_palette as *const () as usize,
    )?;
    let _ = BUILD_PALETTE.set(unsafe { std::mem::transmute::<usize, BuildPalette>(build_palette) });
-   if !crate::mana_theme::share_publisher(found.publish, THEME_STATE_SIZE, apply_saved_gradient) {
-      let publish = hook(
-         found.publish,
-         found.publish_prologue,
-         publish_local_theme as *const () as usize,
-      )?;
-      let _ = PUBLISH.set(unsafe { std::mem::transmute::<usize, PublishTheme>(publish) });
-   }
-   if let Some(publish_window) = found.publish_window {
-      let publish_window = hook(
-         publish_window,
-         desktop_appearance::THEME_PROLOGUE,
-         publish_window_theme as *const () as usize,
-      )?;
-      let _ = PUBLISH_WINDOW
-         .set(unsafe { std::mem::transmute::<usize, PublishWindowTheme>(publish_window) });
-   }
-   let _ = APPLY_GRADIENT
-      .set(unsafe { std::mem::transmute::<usize, ApplyGradient>(found.apply_gradient) });
-   let set_base = unsafe {
-      phoenix_hook::x86::hook_relative_entry(
-         image,
-         found.set_base,
-         desktop_appearance::SET_BASE_THEME_PROLOGUE_LEN,
-         set_base_theme as *const () as usize,
-      )
-   }
-   .map_err(|err| err.to_string())?;
-   let _ = SET_BASE.set(unsafe { std::mem::transmute::<usize, SetBaseTheme>(set_base) });
    let commit = hook(
       found.commit_local,
-      found.commit_prologue,
+      desktop_appearance::COMMIT_PROLOGUE,
       commit_local_theme as *const () as usize,
    )?;
    let _ = COMMIT_LOCAL.set(unsafe { std::mem::transmute::<usize, CommitLocalTheme>(commit) });
@@ -281,45 +247,11 @@ extern "C" fn build_local_palette(out: *mut u8, state: *const u8) -> *mut u8 {
    }
 }
 
-extern "C" fn publish_local_theme(app: *mut u8, state: *mut u8) {
-   let original = PUBLISH.wait();
-   // SAFETY: the publisher takes ownership of a mutable, caller-provided
-   // native theme state. Its other fields keep their original ownership.
-   unsafe {
-      apply_saved_gradient(state);
-      original(app, state);
-   }
-}
-
 unsafe fn apply_saved_gradient(state: *mut u8) {
    if let Some(gradient) = selected_gradient() {
       // SAFETY: the caller supplies a mutable native theme state verified by
       // the locator.
       unsafe { write_local_theme(state, gradient) };
-   }
-}
-
-extern "C" fn publish_window_theme(window: usize, state: *mut u8, app: *mut u8) {
-   // Phoenix gives the window theme precedence over the global theme as soon
-   // as it loads that window's preferences.
-   // SAFETY: the window publisher consumes the same theme state as the global
-   // publisher.
-   unsafe {
-      apply_saved_gradient(state);
-      PUBLISH_WINDOW.wait()(window, state, app);
-   }
-}
-
-extern "C" fn set_base_theme(mode: u32, app: *mut u8) {
-   // The base setter builds a solid palette before publishing. Use the native
-   // gradient setter so Settings gets the gradient palette on its first render.
-   // SAFETY: both setters run with the same native app context.
-   unsafe {
-      if let Some(gradient) = selected_gradient() {
-         APPLY_GRADIENT.wait()(gradient.data.as_ptr(), app);
-      } else {
-         SET_BASE.wait()(mode, app);
-      }
    }
 }
 
@@ -339,6 +271,8 @@ extern "C" fn resolve_theme(
       unsafe {
          out.copy_from_nonoverlapping(gradient.data.as_ptr(), gradient.data.len());
          *out.add(gradient.data.len()) = gradient.base;
+         // The new resolver distinguishes a preset from a custom theme.
+         *out.add(gradient.data.len() + 1) = 0;
       }
    }
    result

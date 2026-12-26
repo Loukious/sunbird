@@ -79,7 +79,6 @@ type ReadIcon =
    unsafe extern "C" fn(*mut [usize; ICON_ROW_WORDS], *mut u8) -> *mut [usize; ICON_ROW_WORDS];
 
 static COMMIT: OnceLock<ApplyIcon> = OnceLock::new();
-static PREVIEW: OnceLock<ApplyIcon> = OnceLock::new();
 static DISPLAY: OnceLock<ReadIcon> = OnceLock::new();
 static ASSETS: OnceLock<Vec<Icon>> = OnceLock::new();
 static SELECTION: Mutex<Selection> = Mutex::new(Selection {
@@ -106,25 +105,11 @@ pub fn install(image: &Image<'static>) -> Result<(), String> {
    }
    .map_err(|err| err.to_string())?;
    let _ = COMMIT.set(unsafe { std::mem::transmute::<usize, ApplyIcon>(commit) });
-   if let Some(radio) = found.radio {
-      // SAFETY: this legacy radio action forwards the same icon row and
-      // context.
-      unsafe {
-         let _ = PREVIEW.set(std::mem::transmute::<usize, ApplyIcon>(radio.preview));
-         x86::redirect_call(
-            image,
-            radio.call,
-            radio.preview,
-            preview_icon as *const () as usize,
-         )
-      }
-      .map_err(|err| err.to_string())?;
-   }
-   let getter = found.display.getter;
+   let getter = found.getter;
    // SAFETY: both calls initialize the picker's native icon row return slot.
    unsafe {
       let _ = DISPLAY.set(std::mem::transmute::<usize, ReadIcon>(getter));
-      for call in found.display.calls {
+      for call in found.calls {
          x86::redirect_call(image, call, getter, display_icon as *const () as usize)
             .map_err(|err| err.to_string())?;
       }
@@ -168,20 +153,12 @@ extern "C" fn display_icon(
 }
 
 extern "C" fn commit_icon(row: *const usize, host: usize, app: *mut u8) {
-   apply_icon(*COMMIT.wait(), row, host, app);
-}
-
-extern "C" fn preview_icon(row: *const usize, host: usize, app: *mut u8) {
-   apply_icon(*PREVIEW.wait(), row, host, app);
-}
-
-fn apply_icon(original: ApplyIcon, row: *const usize, host: usize, app: *mut u8) {
    let selected = ENABLED
       .load(Ordering::Acquire)
       .then(|| row_icon(row))
       .flatten();
    // SAFETY: invokes the original native callback with its unchanged arguments.
-   unsafe { original(row, host, app) };
+   unsafe { COMMIT.wait()(row, host, app) };
    if let Some(icon) = selected {
       let id = (icon.id != "AppIcon").then_some(icon.id.as_str());
       save(|choices| choices.icon = id.map(str::to_owned));

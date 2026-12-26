@@ -8,12 +8,14 @@
 
 use std::ffi::c_void;
 
+#[cfg(target_arch = "x86_64")] pub mod desktop_api_origin;
 #[cfg(target_arch = "x86_64")] pub mod desktop_appearance;
 #[cfg(target_arch = "x86_64")]
 pub mod desktop_stream_quality;
 #[cfg(target_arch = "x86_64")] pub mod desktop_voice;
 #[cfg(feature = "file")] pub mod file;
 pub mod index;
+#[cfg(target_arch = "x86_64")] pub mod media_engine;
 #[cfg(desktop_locators)]
 pub mod layout;
 pub mod ios;
@@ -88,7 +90,13 @@ pub const LIBRARIES: &[&str] = &["discord-phoenix", "DiscordDevelopment", "libst
 #[cfg(target_os = "ios")]
 pub const LIBRARIES: &[&str] = &["PhoenixFatClient"];
 #[cfg(target_os = "macos")]
-pub const LIBRARIES: &[&str] = &["Discord", "Discord Development", "libstand_in.dylib"];
+pub const LIBRARIES: &[&str] = &[
+   "Discord",
+   "Discord Development",
+   "Discord Canary",
+   "Discord PTB",
+   "libstand_in.dylib",
+];
 #[cfg(target_os = "windows")]
 pub const LIBRARIES: &[&str] = &["Discord.exe", "DiscordDevelopment.exe", "stand_in.dll"];
 
@@ -97,7 +105,12 @@ pub const LIBRARIES: &[&str] = &["Discord.exe", "DiscordDevelopment.exe", "stand
 #[cfg(target_os = "linux")]
 pub const CLIENTS: &[&str] = &["discord-phoenix", "DiscordDevelopment"];
 #[cfg(target_os = "macos")]
-pub const CLIENTS: &[&str] = &["Discord", "Discord Development"];
+pub const CLIENTS: &[&str] = &[
+   "Discord",
+   "Discord Development",
+   "Discord Canary",
+   "Discord PTB",
+];
 
 /// What macOS Phoenix sets when it re-execs itself to apply its malloc
 /// settings.

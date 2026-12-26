@@ -9,7 +9,9 @@
 //! back to Stable always works and never downgrades Discord.
 //!
 //! A prerelease start compares the installed Discord with prerelease's pin
-//! too, and asks once per pin in a banner that stays until closed.
+//! too. With updates on and a Discord Sunbird can stage, it downloads the pin
+//! by itself (the launcher keeps the loader it has until then), and otherwise
+//! asks once per pin in a banner that stays until closed.
 
 use std::{
    sync::{
@@ -37,14 +39,6 @@ use crate::{
    },
 };
 
-/// The tag of the switch's OS notification, whose presses
-/// `discord_prompt` routes here.
-#[cfg(any(windows, target_os = "linux"))]
-pub const TAG: &str = "channel-gate";
-#[cfg(any(windows, target_os = "linux"))]
-const DOWNLOAD: &str = "download";
-#[cfg(any(windows, target_os = "linux"))]
-const CANCEL: &str = "cancel";
 /// In Sunbird's home, the last prerelease pin a start asked to download.
 /// Apart from `discord_prompt`'s record, so a stable offer never hides it.
 const PROMPTED: &str = "discord-prerelease.prompted";
@@ -56,7 +50,7 @@ const INSTALL_DISCORD: &str = "curl -fsSL https://assets.sunbird.tools/plugins/i
 /// Discord's warning yellow.
 const WARNING: u32 = 0xFFF0_B232;
 /// How long a start's banner waits for the overlay hook.
-const BANNER_WAIT: Duration = Duration::from_secs(60);
+pub const BANNER_WAIT: Duration = Duration::from_secs(60);
 
 /// How this Discord gets the build a channel needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,10 +65,10 @@ pub enum Updater {
       expect(dead_code, reason = "only Windows and Linux stage Discord builds")
    )]
    Unmanaged,
-   /// Discord's own updater (macOS).
+   /// Discord's own updater (macOS, and Windows channel installs).
    #[cfg_attr(
-      not(any(target_os = "macos", test)),
-      expect(dead_code, reason = "only macOS leaves Discord to its own updater")
+      not(any(target_os = "macos", windows, test)),
+      expect(dead_code, reason = "Linux never leaves Discord to its own updater")
    )]
    Discord,
 }
@@ -183,6 +177,10 @@ fn update_first(updater: Updater, version: &str) -> String {
 
 #[cfg(any(windows, target_os = "linux"))]
 fn updater() -> Updater {
+   #[cfg(windows)]
+   if crate::discord_update::channel_install() {
+      return Updater::Discord;
+   }
    if crate::discord_update::can_download() {
       Updater::Sunbird
    } else {
@@ -374,7 +372,7 @@ fn untested_stable(pin: &str) -> String {
    )
 }
 
-/// The Updater's and the notification's lines for a download prerelease
+/// The Updater's and the dialog's lines for a download prerelease
 /// needs.
 #[must_use]
 pub fn offer_text(pin: &Pin) -> (String, String) {
@@ -389,38 +387,25 @@ pub fn offer_text(pin: &Pin) -> (String, String) {
    )
 }
 
+/// Asks in a dialog over the Updater tab, whose row offers the same
+/// buttons once it is closed. Its bar shows the download.
 #[cfg(any(windows, target_os = "linux"))]
 fn ask_download(title: &str, body: &str) {
+   use crate::discord_prompt::Answer;
+
    let title = title.to_owned();
    let body = body.to_owned();
-   // Showing one can wait on the OS.
    thread::spawn(move || {
-      let _ = phoenix_ui_desktop::ask(&phoenix_ui_desktop::Ask {
-         tag:     TAG,
-         title:   &title,
-         body:    &body,
-         buttons: &[(DOWNLOAD, "Download"), (CANCEL, "Cancel")],
-      });
+      match crate::discord_prompt::ask(&title, &body, &["Download", "Cancel"]) {
+         Answer::Pressed(0) => download(),
+         Answer::Pressed(_) => cancel(),
+         Answer::Closed | Answer::NotShown => {},
+      }
    });
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 const fn ask_download(_title: &str, _body: &str) {}
-
-/// A press on the switch's OS notification.
-#[cfg(any(windows, target_os = "linux"))]
-pub fn pressed(button: &str) {
-   match button {
-      DOWNLOAD => {
-         if matches!(gate(), Gate::Offer(_)) {
-            crate::discord_prompt::follow();
-         }
-         download();
-      },
-      CANCEL => cancel(),
-      _ => {},
-   }
-}
 
 /// Downloads the build the switch offered.
 pub fn download() {
@@ -575,7 +560,14 @@ pub fn check_on_start() {
             installed.as_deref().unwrap_or("?"),
             pin.version
          );
-         if discord_pins::once_per_pin(PROMPTED, &pin.version) {
+         // The launcher keeps the loader it has until this build is staged,
+         // as on stable.
+         if updater() == Updater::Sunbird
+            && !is_staged(&pin.version)
+            && crate::config::load().auto_update
+         {
+            download_on_start(pin);
+         } else if discord_pins::once_per_pin(PROMPTED, &pin.version) {
             show(older_notice(&pin, installed.as_deref().unwrap_or("?")));
          }
       },
@@ -680,6 +672,14 @@ fn download_for_start(pin: Pin) {
 fn download_for_start(_pin: Pin) {}
 
 #[cfg(any(windows, target_os = "linux"))]
+fn download_on_start(pin: Pin) {
+   crate::discord_prompt::fetch(crate::discord_update::Distro::pinned(pin, None));
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn download_on_start(_pin: Pin) {}
+
+#[cfg(any(windows, target_os = "linux"))]
 fn restart_for_discord() {
    crate::discord_update::restart();
 }
@@ -690,18 +690,28 @@ const fn restart_for_discord() {}
 /// Saves stable from a start's banner, and offers the restart that puts
 /// the stable loader back.
 fn switch_to_stable() {
-   if let Err(err) = crate::config::save_channel(Channel::Stable) {
+   discard_staged();
+   switch_from_banner(Channel::Stable);
+}
+
+/// Saves prerelease from a banner on a Discord build prerelease is tested
+/// with, and offers the restart that brings its loader.
+pub fn switch_to_prerelease() {
+   switch_from_banner(Channel::Prerelease);
+}
+
+fn switch_from_banner(channel: Channel) {
+   if let Err(err) = crate::config::save_channel(channel) {
       phoenix_ui_desktop::toast(&not_saved(&err));
       return;
    }
-   discard_staged();
    start(Gate::Idle);
    crate::settings::refresh();
    show(Notice {
       accent: None,
       ..sticky(
-         "Sunbird goes back to Stable when Discord restarts",
-         "The launcher puts the stable loader back.",
+         &format!("Sunbird switches to {} when Discord restarts", channel.label()),
+         &format!("The launcher brings the {} loader.", channel.label()),
          vec![NoticeAction::new("Restart", true, crate::restart_after_update)],
       )
    });

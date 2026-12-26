@@ -1,25 +1,52 @@
-//! Checks the running Discord against the recommended build and the patches
-//! installed at startup. Recovery reports failures in the core patches.
+//! Warns when Discord is not a build `web/discord.json` lists for this OS
+//! (`discord_pins`), older or newer, since the locators were checked on
+//! those builds. Where Sunbird can download the pinned build, the offer to
+//! (`discord_prompt`) takes the warning's place.
 
-use std::cmp::Ordering;
+use std::{
+   cmp::Ordering,
+   sync::OnceLock,
+   time::Duration,
+};
+
+use phoenix_runtime::update::Channel;
 
 use crate::{
    discord_pins,
-   health::{
-      self,
-      PatchHealth,
-   },
    notices::{
       self,
       Notice,
+      NoticeAction,
    },
 };
 
 /// Discord's warning yellow.
 const WARNING: u32 = 0xFFF0_B232;
 
-/// Offers a Discord update or reports missing features on an unlisted build.
-/// Blocks on the network, so it runs off Discord's threads.
+/// The UTC day the running Discord's source was committed, once [`read_date`]
+/// read it.
+static DATE: OnceLock<Option<String>> = OnceLock::new();
+
+/// Reads [`date`] from Discord's image, before the plugins load.
+pub fn read_date(ix: &crate::located::LazyIndex<'_>) {
+   DATE.get_or_init(|| {
+      let date = crate::located::BUILD_DATE.get(ix);
+      match &date {
+         Ok(date) => log::info!("discord build date: {date}"),
+         Err(err) => log::info!("discord build date: {err}, every plugin's min-discord passes"),
+      }
+      date.ok()
+   });
+}
+
+/// What `min-discord` is compared to.
+pub fn date() -> Option<String> {
+   DATE.get().cloned().flatten()
+}
+
+/// Compares the running Discord with the tested builds and shows a notice
+/// when it is none of them. Blocks on the network, so it runs off Discord's
+/// threads.
 pub fn check() {
    #[cfg(target_os = "linux")]
    record_appimage();
@@ -49,57 +76,149 @@ pub fn check() {
    let Some(supported) = pins.tested().first().map(|&version| version.to_owned()) else {
       return;
    };
-   let Some((title, body)) = build_notice(&installed, &supported, &health::snapshot()) else {
-      return;
-   };
-   log::warn!("discord version: {title}. {body}");
-   if !phoenix_runtime::first_time("discord-build-notice", &format!("{installed}/{supported}")) {
+   // Sunbird can put the tested build in place of this one, older or newer.
+   #[cfg(any(windows, target_os = "linux"))]
+   let installable = pins.pin.filter(|_| crate::discord_update::can_download());
+   #[cfg(not(any(windows, target_os = "linux")))]
+   let installable: Option<discord_pins::Pin> = None;
+   let order = compare(&installed, &supported);
+   // A build stable isn't tested with yet may be prerelease's.
+   let prerelease = order == Some(Ordering::Greater)
+      && discord_pins::fetch_for(Channel::Prerelease).is_ok_and(|pins| pins.is_tested(&installed));
+   let (title, advice) = wording(order, prerelease, installable.is_some(), &supported);
+   log::warn!("discord version: running {installed}, supported {supported}");
+   if dismissed(&supported) {
       return;
    }
-   // Stays until closed: a five second banner at startup goes unread.
+   let body = format!("Running {installed}, Sunbird is tested with {supported}. {advice}");
+   let actions = actions(prerelease, installable.as_ref(), supported);
+   // Stays until closed, and comes back each start until it is dismissed.
    let notice = Notice {
-      source:    "Sunbird".to_owned(),
-      title:     title.to_owned(),
-      body:      Some(body.clone()),
-      accent:    Some(WARNING),
-      duration:  None,
+      source: "Sunbird".to_owned(),
+      title: title.to_owned(),
+      body: Some(body.clone()),
+      accent: Some(WARNING),
+      duration: None,
       pressable: false,
-      picture:   None,
-      actions:   Vec::new(),
+      picture: None,
+      actions,
    };
-   if notices::show(notice).is_none() {
+   // This runs at startup, which can beat the banner hook.
+   if notices::show_when_ready(notice, Duration::from_secs(60)).is_none() {
       phoenix_ui_desktop::notify(title, Some(&body));
    }
 }
 
-fn build_notice(
-   installed: &str,
-   recommended: &str,
-   patches: &PatchHealth,
-) -> Option<(&'static str, String)> {
-   if !patches.critical_failures().is_empty() {
-      return None;
+/// The banner's title and advice for a Discord `order` against the tested
+/// build `supported`.
+fn wording(
+   order: Option<Ordering>,
+   prerelease: bool,
+   installable: bool,
+   supported: &str,
+) -> (&'static str, String) {
+   match order {
+      Some(Ordering::Greater) if prerelease => {
+         (
+            "Discord is newer than Sunbird Stable supports",
+            if installable {
+               format!(
+                  "Sunbird Prerelease is tested with this build. Switch to it, or install \
+                   Discord {supported} to stay on Stable."
+               )
+            } else {
+               "Sunbird Prerelease is tested with this build. Switch to it to keep every \
+                feature on."
+                  .to_owned()
+            },
+         )
+      },
+      Some(Ordering::Less) => {
+         (
+            "Discord is older than Sunbird supports",
+            if installable {
+               format!("Install Discord {supported} to update it.")
+            } else {
+               "Update Discord.".to_owned()
+            },
+         )
+      },
+      Some(Ordering::Greater) => {
+         (
+            "Discord is newer than Sunbird supports",
+            if installable {
+               format!(
+                  "Some features may not work on this build. Install Discord {supported} to go \
+                   back to the tested one."
+               )
+            } else {
+               "Some features may not work on this build.".to_owned()
+            },
+         )
+      },
+      Some(Ordering::Equal) | None => {
+         (
+            "Discord is not a build Sunbird supports",
+            "Some features may not work.".to_owned(),
+         )
+      },
    }
-   if compare(installed, recommended) == Some(Ordering::Less) {
-      let advice = if cfg!(any(windows, target_os = "linux")) {
-         "Update it from Sunbird's Updater tab in User Settings."
-      } else {
-         "Update Discord."
-      };
-      return Some((
-         "Discord is older than Sunbird's recommended build",
-         format!("Running {installed}, the recommended build is {recommended}. {advice}"),
+}
+
+/// Switch to Prerelease when it is tested with this build, Install where
+/// Sunbird can put the tested build in place, and Don't show again.
+fn actions(
+   prerelease: bool,
+   installable: Option<&discord_pins::Pin>,
+   supported: String,
+) -> Vec<NoticeAction> {
+   let mut actions = Vec::new();
+   if prerelease {
+      actions.push(NoticeAction::new(
+         "Switch to Prerelease",
+         true,
+         crate::channel_gate::switch_to_prerelease,
       ));
    }
-   (!patches.feature_failures().is_empty()).then(|| {
-      (
-         "Sunbird is running with limited features",
-         format!(
-            "Discord {installed} passed Sunbird's startup checks. Some optional patches could not \
-             load."
-         ),
-      )
+   #[cfg(any(windows, target_os = "linux"))]
+   if let Some(pin) = installable.cloned() {
+      let label = format!("Install {}", pin.version);
+      actions.push(NoticeAction::new(&label, !prerelease, move || install(pin.clone())));
+   }
+   #[cfg(not(any(windows, target_os = "linux")))]
+   let _ = installable;
+   actions.push(NoticeAction::new("Don't show again", false, move || {
+      dismiss(&supported);
+   }));
+   actions
+}
+
+/// In Sunbird's home, the tested build whose banner was dismissed for good.
+const DISMISSED: &str = "discord-build-notice.dismissed";
+
+fn dismissed(supported: &str) -> bool {
+   phoenix_runtime::state().is_some_and(|state| {
+      std::fs::read_to_string(state.home.join(DISMISSED)).is_ok_and(|text| text.trim() == supported)
    })
+}
+
+fn dismiss(supported: &str) {
+   if let Some(state) = phoenix_runtime::state()
+      && let Err(err) = std::fs::write(state.home.join(DISMISSED), supported)
+   {
+      log::info!("discord version: {DISMISSED}: {err}");
+   }
+}
+
+/// Stages `pin` in the launcher's `manual` slot, which installs it on the
+/// next restart even over a newer Discord.
+#[cfg(any(windows, target_os = "linux"))]
+fn install(pin: discord_pins::Pin) {
+   use crate::discord_update;
+   crate::discord_prompt::follow();
+   if !discord_update::download_distro(discord_update::Distro::replacing(pin)) {
+      phoenix_ui_desktop::toast("A Discord download is already running.");
+   }
 }
 
 /// Records the `AppImage`'s build for the launcher, which can't read it from
@@ -142,10 +261,17 @@ fn compare(installed: &str, supported: &str) -> Option<Ordering> {
 }
 
 /// The `AppImage`'s version, from the desktop entry its runtime mounts at
-/// `APPDIR`, or the version `scripts/install-discord.sh` recorded.
+/// `APPDIR`, the version `scripts/install-discord.sh` recorded, or the one a
+/// distribution's package sets in `SUNBIRD_DISCORD_VERSION`.
 #[cfg(target_os = "linux")]
 pub fn installed() -> Option<String> {
-   appimage_version().or_else(crate::discord_update::managed_version)
+   appimage_version()
+      .or_else(crate::discord_update::managed_version)
+      .or_else(|| {
+         std::env::var("SUNBIRD_DISCORD_VERSION")
+            .ok()
+            .filter(|version| !version.is_empty())
+      })
 }
 
 #[cfg(target_os = "linux")]
@@ -217,29 +343,5 @@ mod tests {
       assert_eq!(compare("2.0.100825", "0.1.0.2498"), Some(Ordering::Greater));
       assert_eq!(compare("2.0.131072", "2.0.100825"), Some(Ordering::Greater));
       assert_eq!(compare("0.1.0-dev", "0.1.0.2334"), None);
-   }
-
-   #[test]
-   fn reports_patch_failures_instead_of_rejecting_a_newer_build() {
-      let mut patches = PatchHealth {
-         patches: vec![health::Patch {
-            name:  "settings",
-            kind:  health::Kind::Critical,
-            error: None,
-         }],
-      };
-      let (installed, recommended) = ("2.0.100901", "0.1.0.2498");
-      assert!(build_notice(installed, recommended, &patches).is_none());
-      patches.patches.push(health::Patch {
-         name:  "color_themes",
-         kind:  health::Kind::Feature,
-         error: Some("publisher changed".to_owned()),
-      });
-      assert_eq!(
-         build_notice(installed, recommended, &patches).map(|(title, _)| title),
-         Some("Sunbird is running with limited features")
-      );
-      patches.patches[0].error = Some("settings unavailable".to_owned());
-      assert!(build_notice(installed, recommended, &patches).is_none());
    }
 }

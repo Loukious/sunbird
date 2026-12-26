@@ -21,6 +21,7 @@ use phoenix_hook::{
    image::Image,
 };
 use phoenix_sigs::locate::{
+   RELAUNCH_FLAG,
    WINDOWS_RESTART_SCRIPT,
    windows_restart_script,
 };
@@ -47,10 +48,6 @@ if ($arguments) { $opts.ArgumentList = $arguments }
 Start-Process -FilePath $exePath @opts
 "#;
 
-/// Build 2498's Ctrl+R starts `Discord.exe --phoenix-relaunch <pid>`, which
-/// waits for this process and starts Discord without Sunbird.
-const RELAUNCH_FLAG: &[u8] = b"--phoenix-relaunch";
-
 type CreateProcessW = unsafe extern "system" fn(
    app: *const u16,
    command: *mut u16,
@@ -64,12 +61,16 @@ type CreateProcessW = unsafe extern "system" fn(
    info: *mut c_void,
 ) -> i32;
 
+const CREATE_SUSPENDED: u32 = 0x4;
+
 static CREATE_PROCESS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+   #[cfg(x86_desktop)]
+   fn ResumeThread(thread: *mut c_void) -> u32;
 }
 
 pub fn install(image: &Image<'static>) {
@@ -81,7 +82,8 @@ fn redirect_script(image: &Image<'static>) {
    let addr = match crate::located::get("locate::windows_restart_script", || {
       windows_restart_script(image)
    }) {
-      Ok(addr) => addr,
+      Ok(Some(addr)) => addr,
+      Ok(None) => return,
       Err(err) => {
          log::warn!("could not redirect Discord restart: {err}");
          return;
@@ -142,22 +144,38 @@ unsafe extern "system" fn create_process_detour(
       Some((launcher, line)) => (launcher.as_ptr(), line.as_mut_ptr()),
       None => (app, command),
    };
+   // SAFETY: the caller's strings, or the relaunch ones above.
+   #[cfg(x86_desktop)]
+   let engine = unsafe { crate::media_engine::enters(app, command) };
+   #[cfg(not(x86_desktop))]
+   let engine = false;
    // SAFETY: the caller's arguments, or the NUL-terminated relaunch strings
    // `relaunch` keeps alive across the call.
-   unsafe {
+   let started = unsafe {
       original(
          app,
          command,
          process_attrs,
          thread_attrs,
          inherit,
-         flags,
+         if engine { flags | CREATE_SUSPENDED } else { flags },
          env,
          dir,
          startup,
          info,
       )
+   };
+   #[cfg(x86_desktop)]
+   if engine && started != 0 {
+      // SAFETY: the call filled `info` with a process that is still suspended.
+      unsafe {
+         crate::media_engine::enter(info);
+         if flags & CREATE_SUSPENDED == 0 {
+            ResumeThread(info.cast::<*mut c_void>().add(1).read_unaligned());
+         }
+      }
    }
+   started
 }
 
 /// # Safety

@@ -31,7 +31,7 @@ use super::{
    register_action,
 };
 
-pub(super) const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
+pub(super) const SERVER_INVITE: &str = "https://discord.gg/HuJbSbZctZ";
 
 pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    root = heading(b, root, "Developer");
@@ -91,6 +91,26 @@ fn developer_card(b: &Builder) -> RawDiv {
          BtnVariant::Secondary,
          BtnSize::Medium,
          Action::OpenDevTools,
+      ),
+   );
+   dev_card = b.push_div(dev_card, b.divider());
+   let (title, place) = if cfg!(target_os = "macos") {
+      ("Menu Bar Icon", "menu bar")
+   } else {
+      ("Tray Icon", "system tray")
+   };
+   dev_card = b.push_div(
+      dev_card,
+      b.switch_row(
+         "sunbird-tray-icon",
+         title,
+         Some(&format!(
+            "Show Sunbird's menu in the {place}. Without it, use these settings, or {} for \
+             DevTools.",
+            phoenix_ui_desktop::DEVTOOLS_SHORTCUT
+         )),
+         crate::config::load().tray_icon,
+         Action::SetTrayIcon,
       ),
    );
    dev_card = b.push_div(dev_card, b.divider());
@@ -157,7 +177,7 @@ fn startup_card(b: &Builder) -> RawDiv {
       b.switch_row(
          "sunbird-auto-update",
          "Auto-update Sunbird on launch",
-         Some("Download the newest Sunbird loader each time the launcher starts Discord."),
+         Some("Download the newest Sunbird loader and update plugins each time the launcher starts Discord."),
          config.auto_update,
          Action::SetStartupSetting(|config, on| config.auto_update = on),
       ),
@@ -204,7 +224,10 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
    card = b.push_div(b.push_div(card, b.divider()), channel_row(b));
    #[cfg(any(windows, target_os = "linux"))]
    {
-      card = b.push_div(b.push_div(card, b.divider()), discord_row(b));
+      // A switch to prerelease shows its download under the switch.
+      if !matches!(crate::channel_gate::gate(), crate::channel_gate::Gate::Staging(_)) {
+         card = b.push_div(b.push_div(card, b.divider()), discord_row(b));
+      }
       if crate::config::load().developer_mode {
          card = b.push_div(b.push_div(card, b.divider()), discord_manifest_row(b));
       }
@@ -371,6 +394,8 @@ pub(super) fn confirm_developer_mode() {
          },
          ModalSection::Footer(vec![ModalButton {
             label:    "Enable Developer Mode".to_owned(),
+            icon:     None,
+            size:     None,
             danger:   true,
             primary:  false,
             on_press: Arc::new(move || {
@@ -384,6 +409,7 @@ pub(super) fn confirm_developer_mode() {
             }),
          }]),
       ],
+      frames:   Vec::new(),
    });
    let _ = page_id.set(id);
 }
@@ -593,6 +619,8 @@ fn discord_row(b: &Builder) -> RawDiv {
       State::Current => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
       #[cfg(target_os = "linux")]
       State::Unmanaged => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
+      #[cfg(windows)]
+      State::ChannelInstall => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
       State::Available(_) => ("Download", BtnVariant::Primary, DiscordStep::Download),
       State::Downloading { .. } => ("Cancel", BtnVariant::Secondary, DiscordStep::Cancel),
       State::Unpacking(_) => ("Working...", BtnVariant::Secondary, DiscordStep::Check),

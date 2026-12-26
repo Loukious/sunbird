@@ -214,6 +214,11 @@ pub struct Image<'a> {
    pub arm_exidx:       Option<(usize, usize)>,
    /// PE64 exception directory, the function table on Windows.
    pub pdata:           Option<Pdata>,
+   /// The PE load config's CFG dispatch slot, which every guarded indirect
+   /// call goes through with its target in `rax`. A file's slot holds a
+   /// `jmp rax` in the image, and the loader of a process with CFG on points
+   /// it into ntdll.
+   pub guard_dispatch:  Option<usize>,
    /// Width of a pointer in this image, 4 for 32-bit and 8 for 64-bit. A file
    /// parsed offline keeps the target's width, not the host's.
    pub pointer_width:   usize,
@@ -242,52 +247,101 @@ static SEARCH_THREADS: LazyLock<usize> =
 #[derive(Default)]
 pub struct DataHits(std::sync::Mutex<HashMap<Box<[u8]>, Vec<usize>>>);
 
-/// Where an image's `LC_FUNCTION_STARTS` data sits, decoded on first use, since
-/// dyld reports hundreds of images and only the target is ever searched.
+/// Where an image's `LC_FUNCTION_STARTS` data sits.
+///
+/// Lookups decode it in place from a sparse index: the full list is 1.2
+/// million addresses for Discord, 10 MB that would otherwise stay resident
+/// for the whole run.
 pub struct FunctionStarts {
    /// Address of the ULEB128 deltas, readable through [`Image::read`].
    pub data: usize,
    pub len:  usize,
    /// `__TEXT`'s address, which the first delta counts from.
    pub text: usize,
-   decoded:  std::sync::OnceLock<Vec<usize>>,
+   /// Every [`Self::STRIDE`]th start with the offset of the delta after it.
+   index:    std::sync::OnceLock<Vec<(usize, usize)>>,
+}
+
+/// Decodes starts from a position in the delta list.
+struct Starts<'a> {
+   bytes: &'a [u8],
+   pos:   usize,
+   at:    usize,
+}
+
+impl Iterator for Starts<'_> {
+   type Item = usize;
+
+   fn next(&mut self) -> Option<usize> {
+      let (mut delta, mut shift) = (0usize, 0u32);
+      loop {
+         let &byte = self.bytes.get(self.pos)?;
+         self.pos += 1;
+         delta |= usize::from(byte & 0x7F).checked_shl(shift).unwrap_or(0);
+         shift += 7;
+         if byte & 0x80 == 0 {
+            break;
+         }
+      }
+      // A zero delta ends the list; the rest is padding.
+      if delta == 0 {
+         self.pos = self.bytes.len();
+         return None;
+      }
+      self.at = self.at.wrapping_add(delta);
+      Some(self.at)
+   }
 }
 
 impl FunctionStarts {
+   /// A lookup decodes at most this many deltas past its index entry.
+   const STRIDE: usize = 64;
+
    #[must_use]
    pub const fn new(data: usize, len: usize, text: usize) -> Self {
       Self {
          data,
          len,
          text,
-         decoded: std::sync::OnceLock::new(),
+         index: std::sync::OnceLock::new(),
       }
    }
 
-   /// The sorted starts, empty when the data is not mapped.
-   fn starts(&self, image: &Image<'_>) -> &[usize] {
-      self.decoded.get_or_init(|| {
-         let Some(bytes) = image.read(self.data, self.len) else {
-            return Vec::new();
-         };
-         let mut starts = Vec::new();
-         let (mut at, mut delta, mut shift) = (self.text, 0usize, 0u32);
-         for &byte in bytes {
-            delta |= usize::from(byte & 0x7F).checked_shl(shift).unwrap_or(0);
-            shift += 7;
-            if byte & 0x80 != 0 {
-               continue;
-            }
-            // A zero delta ends the list; the rest is padding.
-            if delta == 0 {
-               break;
-            }
-            at = at.wrapping_add(delta);
-            starts.push(at);
-            (delta, shift) = (0, 0);
+   /// The sorted starts, none when the data is not mapped.
+   fn all<'a>(&self, image: &'a Image<'_>) -> Starts<'a> {
+      Starts {
+         bytes: image.read(self.data, self.len).unwrap_or_default(),
+         pos:   0,
+         at:    self.text,
+      }
+   }
+
+   /// The last start at or below `addr`, and the start after it.
+   fn around(&self, image: &Image<'_>, addr: usize) -> Option<(usize, Option<usize>)> {
+      let index = self.index.get_or_init(|| {
+         let mut starts = self.all(image);
+         let mut index = Vec::new();
+         while let Some(start) = starts.next() {
+            index.push((start, starts.pos));
+            starts.nth(Self::STRIDE - 2);
          }
-         starts
-      })
+         index
+      });
+      let slot = index
+         .partition_point(|&(start, _)| start <= addr)
+         .checked_sub(1)?;
+      let (mut start, pos) = index[slot];
+      let mut rest = Starts {
+         pos,
+         at: start,
+         ..self.all(image)
+      };
+      loop {
+         match rest.next() {
+            Some(next) if next <= addr => start = next,
+            next => return Some((start, next)),
+         }
+      }
    }
 }
 
@@ -418,6 +472,7 @@ impl Image<'static> {
                eh_frame_hdr: None,
                arm_exidx: None,
                pdata: None,
+               guard_dispatch: None,
                pointer_width: size_of::<usize>(),
                function_starts,
                data_hits: DataHits::default(),
@@ -461,6 +516,38 @@ impl Image<'static> {
       // page.
       unsafe { swap_protected(writes, page_size, &restore) }
    }
+}
+
+#[cfg(target_vendor = "apple")]
+/// Atomically swaps each `(slot, value)` pair in mapped memory and returns the
+/// values the slots held. Read-only pages are made writable for the write and
+/// get their protection back afterwards.
+///
+/// # Safety
+///
+/// Every slot is a mapped, pointer-aligned word, and code that reads it accepts
+/// either value.
+pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate::Error> {
+   // SAFETY: sysconf has no preconditions.
+   let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(16384);
+   let mut pages = writes.iter().map(|&(slot, _)| slot & !(page_size - 1)).collect::<Vec<usize>>();
+   pages.sort_unstable();
+   pages.dedup();
+   let restore = pages
+      .iter()
+      .map(|&page| {
+         region_protection(page)
+            .map(|prot| (page, prot))
+            .ok_or(crate::Error::Unmapped { addr: page })
+      })
+      .collect::<Result<Vec<_>, _>>()?;
+   if restore.iter().any(|&(_, prot)| prot & libc::PROT_EXEC != 0) {
+      // SAFETY: forwarded from the caller, and `restore` holds each slot's
+      // page.
+      return unsafe { swap_code(writes, page_size, &restore) };
+   }
+   // SAFETY: forwarded from the caller, and `restore` holds each slot's page.
+   unsafe { swap_protected(writes, page_size, &restore) }
 }
 
 /// [`swap_protected`] for code pages. A signed image's `__TEXT` never takes
@@ -753,6 +840,7 @@ impl Image<'static> {
             eh_frame_hdr: None,
             arm_exidx: None,
             pdata: None,
+            guard_dispatch: None,
             pointer_width: size_of::<usize>(),
             function_starts: None,
             data_hits: DataHits::default(),
@@ -956,6 +1044,17 @@ impl Image<'static> {
          .collect()
    }
 
+   /// A PE image mapped at `base` without the loader, which has no path.
+   ///
+   /// # Safety
+   ///
+   /// `base` is the start of a whole mapped image that outlives this one.
+   #[must_use]
+   pub unsafe fn mapped(base: *mut c_void) -> Option<Self> {
+      // SAFETY: forwarded from the caller.
+      unsafe { Self::from_hmodule(win32::GetCurrentProcess(), base) }
+   }
+
    /// # Safety
    ///
    /// `module` is a live `HMODULE` mapped into `process`.
@@ -1033,7 +1132,7 @@ impl Image<'static> {
          });
       }
 
-      Some(Self {
+      let mut image = Self {
          path,
          format: Format::Pe,
          build_id: None,
@@ -1041,10 +1140,18 @@ impl Image<'static> {
          eh_frame_hdr: None,
          arm_exidx: None,
          pdata,
+         guard_dispatch: None,
          pointer_width,
          function_starts: None,
          data_hits: DataHits::default(),
-      })
+      };
+      // The load config is data directory 10 of a PE32+.
+      image.guard_dispatch = opt
+         .get(192..196)
+         .filter(|_| magic == 0x020B)
+         .and_then(|dir| usize::try_from(u32::from_le_bytes(dir.try_into().ok()?)).ok())
+         .and_then(|rva| image.load_config_dispatch(base + rva));
+      Some(image)
    }
 
    /// Writes each `(slot, value)` pair into this module's mapped memory and
@@ -1354,6 +1461,105 @@ impl Image<'static> {
       // jump to the stub is written.
       let hook = unsafe { crate::Inline::attach_into(target, stub, slot) }?;
       Ok(hook.original().addr().get())
+   }
+
+   /// Points each `bl` in `calls` to the detour paired with it, and returns the
+   /// entry of the one function they call. Other callers still reach that
+   /// function: its entry is hooked, and a stub tells the calls apart by the
+   /// address they return to.
+   ///
+   /// # Safety
+   ///
+   /// Each detour has the function's exact ABI, return slot in `x8` included.
+   #[cfg(arm64_desktop)]
+   pub unsafe fn hook_calls(&self, calls: &[(usize, usize)]) -> Result<usize, crate::Error> {
+      use crate::Hook as _;
+
+      // SAFETY: forwarded from the caller.
+      let hook = unsafe { self.attach_calls(calls) }?;
+      Ok(hook.original().addr().get())
+   }
+
+   /// [`Self::hook_calls`] for the one `bl` at `site` to a function returning
+   /// through `x8`: `detour` and the returned original take the return slot
+   /// first, as in [`Self::hook_sret_entry`].
+   ///
+   /// # Safety
+   ///
+   /// `detour` has the function's ABI with the return slot moved first.
+   #[cfg(arm64_desktop)]
+   pub unsafe fn hook_sret_call(&self, site: usize, detour: usize) -> Result<usize, crate::Error> {
+      use crate::Hook as _;
+
+      let no_memory = || {
+         crate::Error::Attach {
+            backend: "call",
+            target:  site,
+            message: "no memory for the sret thunks".to_owned(),
+         }
+      };
+      let detour = sret_callee(detour).ok_or_else(no_memory)?;
+      // SAFETY: forwarded from the caller, `detour` moves `x8` first.
+      let hook = unsafe { self.attach_calls(&[(site, detour)]) }?;
+      if let Some(original) = sret_caller(hook.original().addr().get()) {
+         return Ok(original);
+      }
+      // SAFETY: the caller hooks before any thread reaches the call, so none is
+      // inside the detour or the trampoline yet.
+      unsafe { hook.detach() }?;
+      Err(no_memory())
+   }
+
+   /// # Safety
+   ///
+   /// As for [`Self::hook_calls`].
+   #[cfg(arm64_desktop)]
+   unsafe fn attach_calls(&self, calls: &[(usize, usize)]) -> Result<crate::Inline, crate::Error> {
+      use std::sync::atomic::AtomicPtr;
+
+      use crate::arm64::{
+         self,
+         Insn,
+      };
+
+      let refuse = |target: usize, message: &str| {
+         crate::Error::Attach {
+            backend: "call",
+            target,
+            message: message.to_owned(),
+         }
+      };
+      let callee = |site: usize| {
+         let word = self
+            .read(site, 4)
+            .filter(|_| self.is_code(site))
+            .and_then(|code| code.try_into().ok())
+            .ok_or(crate::Error::Unmapped { addr: site })?;
+         match arm64::decode(u32::from_le_bytes(word), site) {
+            Insn::Bl { target } => Ok(target),
+            _ => Err(refuse(site, "not a direct call")),
+         }
+      };
+      let &[(first, _), ref rest @ ..] = calls else {
+         return Err(refuse(0, "no calls to hook"));
+      };
+      let addr = callee(first)?;
+      for &(site, _) in rest {
+         if callee(site)? != addr {
+            return Err(refuse(site, "the calls reach different functions"));
+         }
+      }
+      let returns = calls
+         .iter()
+         .map(|&(site, detour)| (site + 4, detour))
+         .collect::<Vec<_>>();
+      let slot = Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut())));
+      let stub = jit_copy(&arm64::call_stub(&returns, std::ptr::from_ref(slot).addr()))
+         .ok_or_else(|| refuse(addr, "no memory for the call stub"))?;
+      let (target, stub) = self.hook_targets(addr, stub)?;
+      // SAFETY: forwarded from the caller. The stub keeps the arguments, and
+      // sunhook fills `slot` before the jump to the stub is written.
+      unsafe { crate::Inline::attach_into(target, stub, slot) }
    }
 
    /// Like [`Self::hook_entry`] for a function returning through `x8`:
@@ -1824,6 +2030,18 @@ impl Image<'_> {
       usize::try_from(u64::from_le_bytes(word)).ok()
    }
 
+   /// `GuardCFDispatchFunctionPointer` of the PE64 load config at `config`,
+   /// when its size reaches that field.
+   #[must_use]
+   pub fn load_config_dispatch(&self, config: usize) -> Option<usize> {
+      const DISPATCH: usize = 0x78;
+      let size = usize::try_from(self.read_u32(config)?).ok()?;
+      if size < DISPATCH + 8 {
+         return None;
+      }
+      self.read_usize(config + DISPATCH).filter(|&slot| slot != 0)
+   }
+
    #[must_use]
    pub fn read_u32(&self, addr: usize) -> Option<u32> {
       Some(u32::from_le_bytes(self.read(addr, 4)?.try_into().ok()?))
@@ -1843,7 +2061,7 @@ impl Image<'_> {
    pub fn functions(&self) -> Vec<(usize, usize)> {
       let mut found = Vec::new();
       let starts: Vec<usize> = if let Some(starts) = &self.function_starts {
-         starts.starts(self).to_vec()
+         starts.all(self).collect()
       } else if let Some(pdata) = self.pdata {
          found.extend((0..pdata.count()).filter_map(|index| pdata.bounds(self, index)));
          found.sort_unstable();
@@ -1900,13 +2118,24 @@ impl Image<'_> {
 
    /// Whether an unwind table starts a function at `addr`. Linkers often put
    /// `.rodata` in the executable segment, so [`Image::is_code`] alone accepts
-   /// pointers to strings. Images without a search table fall back to it.
+   /// pointers to strings. Images without a search table fall back to it, and
+   /// so does code inside an `.eh_frame_hdr` table's span that no FDE covers:
+   /// Android builds since 359206 keep FDEs only for the C++ that unwinds.
    #[must_use]
    pub fn is_function(&self, addr: usize) -> bool {
       if self.function_starts.is_some() {
          return self.function_containing(addr) == Some(addr);
       }
       if self.arm_exidx.is_none() && self.eh_frame_hdr.is_none() && self.pdata.is_none() {
+         return self.is_code(addr);
+      }
+      if self.arm_exidx.is_none()
+         && self.pdata.is_none()
+         && self.function_bounds(addr).is_none()
+         && self
+            .eh_frame_span()
+            .is_some_and(|span| span.contains(&addr))
+      {
          return self.is_code(addr);
       }
       // Thumb code pointers carry bit 0, and `.ARM.exidx` holds the even start.
@@ -1925,11 +2154,7 @@ impl Image<'_> {
    #[must_use]
    pub fn function_containing(&self, addr: usize) -> Option<usize> {
       if let Some(starts) = &self.function_starts {
-         let starts = starts.starts(self);
-         let index = starts
-            .partition_point(|&start| start <= addr)
-            .checked_sub(1)?;
-         return Some(starts[index]);
+         return starts.around(self, addr).map(|(start, _)| start);
       }
 
       if let Some(pdata) = self.pdata {
@@ -1956,20 +2181,15 @@ impl Image<'_> {
    pub fn function_bounds(&self, addr: usize) -> Option<(usize, usize)> {
       if let Some(starts) = &self.function_starts {
          // Each function ends where the next starts, or with its section.
-         let starts = starts.starts(self);
-         let index = starts
-            .partition_point(|&start| start <= addr)
-            .checked_sub(1)?;
+         let (start, next) = starts.around(self, addr)?;
          let section = self
             .segments
             .iter()
-            .find(|segment| segment.executable && segment.contains(starts[index]))?;
-         let end = starts
-            .get(index + 1)
-            .copied()
+            .find(|segment| segment.executable && segment.contains(start))?;
+         let end = next
             .unwrap_or(usize::MAX)
             .min(section.addr + section.bytes.len());
-         return (addr < end).then_some((starts[index], end));
+         return (addr < end).then_some((start, end));
       }
       if let Some(pdata) = self.pdata {
          return pdata.containing(self, addr);
@@ -1977,6 +2197,14 @@ impl Image<'_> {
       let (start, fde) = self.eh_frame_entry(addr)?;
       let end = start.checked_add(self.fde_range(fde, start)?)?;
       (addr < end).then_some((start, end))
+   }
+
+   /// From the first function `.eh_frame_hdr` lists to the end of the last.
+   fn eh_frame_span(&self) -> Option<std::ops::Range<usize>> {
+      let hdr = self.eh_frame_hdr?;
+      let (start, fde) = self.eh_frame_entry(usize::MAX)?;
+      let first = i32::from_ne_bytes(self.read(hdr + 12, 4)?.try_into().ok()?);
+      Some(hdr.checked_add_signed(first as isize)?..start.checked_add(self.fde_range(fde, start)?)?)
    }
 
    /// `(start, fde)` of the last `.eh_frame_hdr` search table entry at or below
@@ -2258,6 +2486,7 @@ mod tests {
             eh_frame_hdr:    None,
             arm_exidx:       None,
             pdata:           None,
+            guard_dispatch:  None,
             pointer_width:   8,
             function_starts: None,
             data_hits:       DataHits::default(),
@@ -2299,6 +2528,7 @@ mod tests {
          eh_frame_hdr: None,
          arm_exidx: None,
          pdata: None,
+         guard_dispatch: None,
          pointer_width: 8,
          function_starts: None,
          data_hits: DataHits::default(),
@@ -2344,12 +2574,78 @@ mod tests {
             eh_frame_hdr: None,
             arm_exidx: None,
             pdata: None,
+            guard_dispatch: None,
             pointer_width: 8,
             function_starts: None,
             data_hits: DataHits::default(),
          };
          assert_eq!(image.find_bytes(b"anchor"), [0x1002, 0x2002]);
          assert_eq!(image.find_data(b"anchor"), expected);
+      }
+   }
+
+   #[test]
+   fn function_starts_lookups_match_the_decoded_list() {
+      const TEXT: usize = 0x1_0000;
+      const DATA: usize = 0x80_0000;
+      // Deltas of one, two and three ULEB128 bytes, several strides long.
+      let mut state = 0x9E37_79B9_u32;
+      let mut starts = Vec::new();
+      let mut deltas = Vec::new();
+      let mut at = TEXT;
+      for _ in 0..FunctionStarts::STRIDE * 5 + 7 {
+         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+         let mut delta = 4 + (state >> 8) as usize % [100, 10_000, 40_000][state as usize % 3];
+         at += delta;
+         starts.push(at);
+         while delta >= 0x80 {
+            deltas.push(delta.to_le_bytes()[0] | 0x80);
+            delta >>= 7;
+         }
+         deltas.push(delta.to_le_bytes()[0]);
+      }
+      let len = deltas.len();
+      deltas.extend([0; 5]);
+      let end = at + 64;
+      let image = Image {
+         path:            String::new(),
+         format:          Format::MachO,
+         build_id:        None,
+         segments:        vec![
+            Segment {
+               addr:       TEXT,
+               bytes:      Cow::Owned(vec![0; end - TEXT]),
+               executable: true,
+               writable:   false,
+            },
+            Segment {
+               addr:       DATA,
+               bytes:      Cow::Owned(deltas),
+               executable: false,
+               writable:   false,
+            },
+         ],
+         eh_frame_hdr:    None,
+         arm_exidx:       None,
+         pdata:           None,
+         guard_dispatch:  None,
+         pointer_width:   8,
+         function_starts: Some(FunctionStarts::new(DATA, len + 5, TEXT)),
+         data_hits:       DataHits::default(),
+      };
+      let bounds = image.functions();
+      assert_eq!(bounds.len(), starts.len());
+      assert_eq!(image.function_containing(starts[0] - 1), None);
+      assert_eq!(image.function_bounds(end), None);
+      for (index, &start) in starts.iter().enumerate() {
+         let next = starts.get(index + 1).copied().unwrap_or(end);
+         assert_eq!(bounds[index], (start, next));
+         for addr in [start, start + 1, next - 1] {
+            assert_eq!(image.function_containing(addr), Some(start));
+            assert_eq!(image.function_bounds(addr), Some((start, next)));
+         }
+         assert!(image.is_function(start));
+         assert!(!image.is_function(start + 1));
       }
    }
 
@@ -2385,6 +2681,7 @@ mod tests {
          eh_frame_hdr:    Some(0x1000),
          arm_exidx:       None,
          pdata:           None,
+         guard_dispatch:  None,
          pointer_width:   8,
          function_starts: None,
          data_hits:       DataHits::default(),

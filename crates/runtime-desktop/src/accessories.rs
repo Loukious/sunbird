@@ -1,12 +1,14 @@
 //! Native GPUI message accessories (`phoenix.ui.addMessageAccessory`) for
 //! Desktop Phoenix. A detour on `MessageRow::render` wraps the rendered row in
 //! a `Div` with the plugins' lines underneath and an optional tinted accent
-//! bar, and a detour on the body builder recolors the body text for a tint.
+//! bar, and a detour on the body builder recolors the body text for a tint or
+//! a text color.
 
 use std::{
    ffi::c_void,
    ptr,
    sync::{
+      Arc,
       LazyLock,
       OnceLock,
       RwLock,
@@ -27,6 +29,7 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::js::Engine;
 use phoenix_runtime::{
    Decoration,
+   DecorationHit,
    Glyph,
    Piece,
    Rendered,
@@ -35,6 +38,7 @@ use phoenix_sigs::locate::{
    message,
    settings,
 };
+use phoenix_themes::Color;
 
 use crate::{
    cache::{
@@ -47,10 +51,6 @@ use crate::{
       RawAnyElement,
    },
 };
-
-/// Offset of the pending/sending message text color inside `RowColors`
-/// (verified at `0x14a741c1f`: `mov edx, [r12 + 0x34]`).
-const ROW_COLORS_MUTED_DELTA: usize = 0x34;
 
 /// Three arguments before build 2383, six from it and nine, the return slot
 /// first, from 2.0.100825 ([`settings::DeleteIds`]). Passing nine to older
@@ -68,8 +68,9 @@ type OptimisticDeleteFn = unsafe extern "C" fn(
    a8: u64,
 ) -> u64;
 
-/// Six arguments up to build 2383, which adds a seventh. Passing it to older
-/// builds only hands them a stack slot they never read.
+/// Six arguments up to build 2383, which adds a seventh, and 2.0.101989 an
+/// eighth. Passing them to older builds only hands them stack slots they
+/// never read.
 type BuildMessageBodyFn = unsafe extern "C" fn(
    msg: *const c_void,
    config: *mut c_void,
@@ -78,6 +79,7 @@ type BuildMessageBodyFn = unsafe extern "C" fn(
    s0: u64,
    s1: u64,
    s2: u64,
+   s3: u64,
 ) -> *mut c_void;
 
 type RenderRowFn = unsafe extern "C" fn(
@@ -95,31 +97,150 @@ type RenderRowFn = unsafe extern "C" fn(
    #[cfg(not(windows))] f0: f32,
 ) -> *mut RawAnyElement;
 
+/// Whether a piece draws in a message's header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Header {
+   /// Under the content, on a line of its own.
+   #[default]
+   No,
+   /// From a `message-header` decorator: drawn after the author's name where
+   /// the message has a header, under its content where it has none.
+   Piece,
+   /// From a `message-mark` decorator: a header piece too, but where the
+   /// message has no header, drawn beside its text while the pointer is over
+   /// the message, when a row can tell.
+   Mark,
+}
+
 /// One rendered plugin message accessory line for Desktop GPUI.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderedAccessory {
-   pub priority: i32,
-   pub text:     String,
-   pub color:    Option<u32>,
-   pub tint:     Option<u32>,
+   pub priority:   i32,
+   pub text:       String,
+   pub color:      Option<u32>,
+   pub tint:       Option<u32>,
+   /// Mixed into the body text's own color, its alpha the share. Only the body
+   /// text takes it, and a tint wins over it.
+   pub text_color: Option<BodyColor>,
    /// Discord's own SVG icons with their colors, drawn in place of `text`
    /// where icons can be drawn.
-   pub icons:    Vec<gpui::Icon>,
-   /// Drawn at the end of a channel row, from `side: "end"`.
-   pub end:      bool,
+   pub icons:      Vec<gpui::Icon>,
+   /// Where in a channel row it draws.
+   pub side:       Side,
+   /// Whether it draws in the message's header, and as what.
+   pub header:     Header,
+   /// The text of the timeout icon's tooltip.
+   pub timeout:    Option<String>,
+   /// `text` as Discord markup with the names it shows, drawn in its place
+   /// under a message.
+   pub markup:     Option<Arc<crate::markup::Prepared>>,
+   /// Earlier versions, drawn above the body.
+   pub edits:      Vec<String>,
+   /// Washed over the row's background, its alpha the strength.
+   pub row:        Option<u32>,
+   /// Hides Discord's own buttons in the toolbar over the message.
+   pub bare:       bool,
+   /// Draws the message's pictures in gray.
+   pub gray:       bool,
+   /// The wasm decorator that drew it on a message, whose plugin alone
+   /// hears a click on it.
+   pub owner:      Option<DecorationHit>,
+}
+
+/// Where a channel decoration draws in its row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Side {
+   /// Before the channel's name, the default.
+   #[default]
+   Start,
+   /// At the row's left edge, before the channel's type icon, from
+   /// `side: "leading"`.
+   Leading,
+   /// At the row's right end, from `side: "end"`.
+   End,
 }
 
 impl RenderedAccessory {
    /// What a wasm decorator drew, with its icons registered for drawing.
-   pub fn from_wasm(rendered: &Rendered, end: bool) -> Self {
+   pub fn from_wasm(rendered: &Rendered, side: Side) -> Self {
       Self {
          priority: rendered.priority,
          text: rendered.text(),
          color: rendered.color(),
          tint: rendered.tint,
+         text_color: None,
          icons: rendered.icons().take(8).filter_map(icon_of).collect(),
-         end,
+         side,
+         header: Header::No,
+         timeout: None,
+         markup: None,
+         edits: Vec::new(),
+         row: None,
+         bare: false,
+         gray: false,
+         owner: None,
       }
+   }
+
+   fn extend_message(items: &mut Vec<Self>, decoration: Decoration, rendered: Rendered, mid: u64) {
+      let mut item = Self {
+         priority: rendered.priority,
+         ..Self::default()
+      };
+      match decoration {
+         Decoration::MessageText => {
+            item.text_color = rendered.tint.map(|tint| {
+               let mut stops = rendered
+                  .pieces
+                  .iter()
+                  .filter(|p| p.text.is_empty() && p.icons.is_empty())
+                  .filter_map(|p| p.color);
+               BodyColor::Mix(tint, [stops.next(), stops.next()])
+            });
+         },
+         Decoration::TimeoutTooltip => item.timeout = Some(rendered.text()),
+         Decoration::MessageEdits => {
+            item.edits = rendered
+               .pieces
+               .into_iter()
+               .map(|piece| piece.text)
+               .collect();
+         },
+         Decoration::MessageRow => item.row = rendered.tint,
+         Decoration::MessageToolbar => item.bare = true,
+         Decoration::MessageMedia => item.gray = true,
+         _ => {
+            item.tint = rendered.tint;
+            item.header = match decoration {
+               Decoration::MessageHeader => Header::Piece,
+               Decoration::MessageMark => Header::Mark,
+               _ => Header::No,
+            };
+            // A tint alone still colors the message.
+            if !rendered.pieces.is_empty() {
+               items.extend(rendered.pieces.into_iter().map(|piece| {
+                  Self {
+                     priority: item.priority,
+                     tint: item.tint,
+                     header: item.header,
+                     markup: (decoration == Decoration::MessageContentMarkup)
+                        .then(|| crate::markup::prepare(&piece.text, mid))
+                        .flatten(),
+                     owner: Some(DecorationHit {
+                        decorator: rendered.decorator,
+                        piece:     piece.index,
+                     }),
+                     text: piece.text,
+                     color: piece.color,
+                     icons: piece.icons.iter().take(8).filter_map(icon_of).collect(),
+                     ..Self::default()
+                  }
+               }));
+               return;
+            }
+         },
+      }
+      items.push(item);
    }
 
    /// One piece of what a wasm decorator drew, with its icons registered.
@@ -128,6 +249,7 @@ impl RenderedAccessory {
          text:  piece.text.clone(),
          color: piece.color,
          icons: piece.icons.iter().take(8).filter_map(icon_of).collect(),
+         owner: None,
       }
    }
 
@@ -136,6 +258,7 @@ impl RenderedAccessory {
          text:  self.text.clone(),
          color: self.color,
          icons: self.icons.clone(),
+         owner: self.owner,
       }
    }
 }
@@ -151,19 +274,33 @@ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
       .map(|svg| crate::icons::register(svg))
       .collect::<Option<std::sync::Arc<[_]>>>()
       .filter(|frames| !frames.is_empty())?;
+   // A wasm glyph's `uri` stays undrawn: nothing here knows the plugin's
+   // permissions to check it against.
    Some(gpui::Icon {
       frames,
       frame_ms: glyph.frame_ms.clamp(16, 10_000),
       color: glyph.color,
+      uri: None,
+      radius: 0,
    })
 }
 
 #[derive(PartialEq, Eq)]
 enum CacheEntry {
-   Pending,
+   /// What the previous render drew, shown until this one settles so a
+   /// re-render never draws the row bare for a frame.
+   Pending(Vec<RenderedAccessory>),
    /// What JS plugins drew, shown while the worker asks wasm decorators.
    Partial(Vec<RenderedAccessory>),
    Ready(Vec<RenderedAccessory>),
+}
+
+impl CacheEntry {
+   fn shown(&self) -> &[RenderedAccessory] {
+      match self {
+         Self::Pending(items) | Self::Partial(items) | Self::Ready(items) => items,
+      }
+   }
 }
 
 static ORIG_RENDER_ROW: OnceLock<RenderRowFn> = OnceLock::new();
@@ -199,24 +336,53 @@ pub fn active() -> bool {
    ACTIVE_COUNT.load(Ordering::Relaxed) > 0 || wasm_active()
 }
 
+/// The places wasm decorators draw on a message.
+const MESSAGE_PLACES: [Decoration; 10] = [
+   Decoration::MessageContent,
+   Decoration::MessageHeader,
+   Decoration::TimeoutTooltip,
+   Decoration::MessageContentMarkup,
+   Decoration::MessageText,
+   Decoration::MessageMark,
+   Decoration::MessageEdits,
+   Decoration::MessageRow,
+   Decoration::MessageToolbar,
+   Decoration::MessageMedia,
+];
+
 fn wasm_active() -> bool {
-   phoenix_runtime::wasm_decorates(Decoration::MessageContent)
-      || phoenix_runtime::wasm_decorates(Decoration::MessageHeader)
+   MESSAGE_PLACES
+      .into_iter()
+      .any(phoenix_runtime::wasm_decorates)
 }
 
 /// Forgets what was drawn for `message_id`, or for every message, so wasm
 /// decorators are asked again.
 pub fn redecorate(message_id: Option<u64>) {
-   if active() {
-      ensure_worker();
-   }
-   if let Ok(mut map) = CACHE.write() {
-      match message_id {
-         Some(id) => map.remove(id),
-         None => map.clear(),
+   let (Some(id), true) = (message_id, active()) else {
+      if let Ok(mut map) = CACHE.write() {
+         match message_id {
+            Some(id) => map.remove(id),
+            None => map.clear(),
+         }
       }
+      redraw();
+      return;
+   };
+   // Wasm decorators only answer on the worker, so dropping the entry drew
+   // the row bare until it did (a one-frame flicker on each redecorate).
+   let queued = CACHE.write().is_ok_and(|mut map| {
+      let Some(shown) = map.get(id).map(|entry| entry.shown().to_vec()) else {
+         return false;
+      };
+      map.insert(id, CacheEntry::Pending(shown));
+      true
+   });
+   if queued {
+      let _ = ensure_worker().send(id);
+   } else {
+      redraw();
    }
-   redraw();
 }
 static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
@@ -241,7 +407,8 @@ pub fn clear_cache() {
 /// An explicit update supersedes the previous render and its promises.
 pub fn begin_render(message_id: u64) -> Option<u64> {
    let mut map = CACHE.write().ok()?;
-   map.insert(message_id, CacheEntry::Pending);
+   let shown = map.get(message_id).map_or_else(Vec::new, |entry| entry.shown().to_vec());
+   map.insert(message_id, CacheEntry::Pending(shown));
    map.revision(message_id)
 }
 
@@ -251,7 +418,7 @@ pub fn begin_render(message_id: u64) -> Option<u64> {
 fn publish(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) -> bool {
    let wasm_after = wasm_active();
    let changed = CACHE.write().is_ok_and(|mut map| {
-      if !matches!(map.get(message_id), Some(CacheEntry::Pending)) {
+      if !matches!(map.get(message_id), Some(CacheEntry::Pending(_))) {
          return false;
       }
       let entry = settled(items, wasm_after);
@@ -293,14 +460,14 @@ pub fn add_resolved(
 ) {
    let pending = CACHE
       .read()
-      .is_ok_and(|map| matches!(map.get(message_id), Some(CacheEntry::Pending)));
+      .is_ok_and(|map| matches!(map.get(message_id), Some(CacheEntry::Pending(_))));
    let sync = if pending { sync() } else { Vec::new() };
    let wasm_after = pending && wasm_active();
    let changed = CACHE.write().is_ok_and(|mut map| {
       let (mut items, partial) = match map.get(message_id) {
          Some(CacheEntry::Ready(items)) => (items.clone(), false),
          Some(CacheEntry::Partial(items)) => (items.clone(), true),
-         Some(CacheEntry::Pending) => (sync, wasm_after),
+         Some(CacheEntry::Pending(_)) => (sync, wasm_after),
          None => return false,
       };
       items.push(item);
@@ -316,16 +483,17 @@ pub fn add_resolved(
 }
 
 /// Settles a `Pending` or `Partial` entry with what the worker drew, on top
-/// of the JS results a `Partial` holds by now.
+/// of the JS results a `Partial` holds by now. True when what the row shows
+/// changed.
 fn complete(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) -> bool {
    CACHE.write().is_ok_and(|mut map| {
       let items = match map.get(message_id) {
-         Some(CacheEntry::Pending) => items,
+         Some(CacheEntry::Pending(_)) => items,
          Some(CacheEntry::Partial(js)) => js.iter().cloned().chain(items).collect(),
          _ => return false,
       };
       let previous = map.replace_at(message_id, revision, settled(items, false));
-      previous.is_some_and(|old| Some(&old) != map.get(message_id))
+      previous.is_some_and(|old| map.get(message_id).is_some_and(|new| old.shown() != new.shown()))
    })
 }
 
@@ -343,7 +511,7 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
                   }
                   let Some((revision, partial)) = CACHE.read().ok().and_then(|map| {
                      let partial = match map.get(mid)? {
-                        CacheEntry::Pending => false,
+                        CacheEntry::Pending(_) => false,
                         CacheEntry::Partial(_) => true,
                         CacheEntry::Ready(_) => return None,
                      };
@@ -358,18 +526,12 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
                         crate::js::ui::render_accessories(&engine, mid, revision)
                      })
                   };
-                  // Desktop draws header accessories under the content, like JS ones.
-                  for decoration in [Decoration::MessageContent, Decoration::MessageHeader] {
-                     items.extend(
-                        phoenix_runtime::wasm_decorate(decoration, mid)
-                           .into_iter()
-                           .map(|rendered| RenderedAccessory::from_wasm(&rendered, false)),
-                     );
+                  for decoration in MESSAGE_PLACES {
+                     for rendered in phoenix_runtime::wasm_decorate(decoration, mid) {
+                        RenderedAccessory::extend_message(&mut items, decoration, rendered, mid);
+                     }
                   }
-                  let non_empty = !items.is_empty();
-                  if complete(mid, items, revision) {
-                     any_visible |= non_empty;
-                  }
+                  any_visible |= complete(mid, items, revision);
                }
                if any_visible {
                   redraw();
@@ -381,11 +543,18 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
 }
 
 fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedAccessory>> {
-   let cached = || match CACHE.read().ok()?.get(message_id)? {
-      CacheEntry::Ready(items) | CacheEntry::Partial(items) if !items.is_empty() => {
-         Some(items.clone())
-      },
-      _ => None,
+   let in_header = crate::headers::has_header(message_id);
+   let cached = || {
+      let items = CACHE
+         .read()
+         .ok()?
+         .get(message_id)?
+         .shown()
+         .iter()
+         .filter(|item| !(in_header && item.header != Header::No))
+         .cloned()
+         .collect::<Vec<_>>();
+      (!items.is_empty()).then_some(items)
    };
    if CACHE.read().is_ok_and(|map| map.contains_key(message_id)) {
       return cached();
@@ -394,7 +563,7 @@ fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedA
       if map.contains_key(message_id) {
          return None;
       }
-      map.insert(message_id, CacheEntry::Pending);
+      map.insert(message_id, CacheEntry::Pending(Vec::new()));
       map.revision(message_id)
    })?;
    let Some(items) = render_now(&SLOW, |engine| {
@@ -403,9 +572,14 @@ fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedA
       let _ = ensure_worker().send(message_id);
       return None;
    };
-   // The body's tint was read earlier in this render, so a tint needs another.
-   let tinted = items.iter().any(|item| item.tint.is_some());
-   if publish(message_id, items, revision) && tinted {
+   // The body and the names were built earlier in this render, so new colors,
+   // versions need another.
+   let recolors = items.iter().any(|item| {
+      item.tint.is_some()
+         || item.text_color.is_some()
+         || !item.edits.is_empty()
+   });
+   if publish(message_id, items, revision) && recolors {
       render.redraw_tint();
    }
    cached()
@@ -435,18 +609,120 @@ pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Op
 
 /// What one inline render may cost Discord's frame before renders move to
 /// workers.
-const INLINE_BUDGET: Duration = Duration::from_millis(2);
+pub const INLINE_BUDGET: Duration = Duration::from_millis(2);
 
-/// Fast read-only tint lookup for the body and header detours (called inside
+/// What `message-header` and `message-mark` decorators drew for `message_id`,
+/// for its header. While they draw anew, it is what they drew last.
+pub fn header_items(message_id: u64) -> Vec<RenderedAccessory> {
+   CACHE
+      .read()
+      .ok()
+      .as_deref()
+      .and_then(|map| map.get(message_id))
+      .map_or_else(Vec::new, |entry| {
+         entry
+            .shown()
+            .iter()
+            .filter(|item| item.header != Header::No)
+            .cloned()
+            .collect()
+      })
+}
+
+/// Fast read-only tint lookup for the header detours (called inside
 /// `MessageRow::render`). Cache misses are queued right afterward by
 /// `render_row_detour`, which triggers a repaint.
 pub fn cached_tint(message_id: u64) -> Option<u32> {
-   match CACHE.read().ok()?.get(message_id)? {
-      CacheEntry::Ready(items) | CacheEntry::Partial(items) => {
-         items.iter().rev().find_map(|item| item.tint)
-      },
-      CacheEntry::Pending => None,
+   CACHE.read().ok()?.get(message_id)?.shown().iter().rev().find_map(|item| item.tint)
+}
+
+/// What the timeout icon on `message_id` says, when a plugin answers for it.
+#[cfg(x86_desktop)]
+pub fn timeout_text(message_id: u64) -> Option<String> {
+   let cache = CACHE.read().ok()?;
+   cache
+      .get(message_id)?
+      .shown()
+      .iter()
+      .rev()
+      .find_map(|item| item.timeout.clone())
+}
+
+/// The earlier versions plugins keep of `message_id`, oldest first, for the
+/// body builder (called inside `MessageRow::render`).
+pub fn cached_edits(message_id: u64) -> Vec<String> {
+   CACHE
+      .read()
+      .ok()
+      .and_then(|cache| {
+         let items = cache.get(message_id)?.shown();
+         items
+            .iter()
+            .rev()
+            .find(|item| !item.edits.is_empty())
+            .map(|item| item.edits.clone())
+      })
+      .unwrap_or_default()
+}
+
+/// Whether a plugin hides Discord's own buttons in the toolbar over
+/// `message_id`.
+#[cfg(x86_desktop)]
+pub fn bare_toolbar(message_id: u64) -> bool {
+   CACHE.read().is_ok_and(|cache| {
+      cache
+         .get(message_id)
+         .is_some_and(|entry| entry.shown().iter().any(|item| item.bare))
+   })
+}
+
+/// Whether a plugin draws the pictures of a message among `ids` in gray. Those
+/// that are no message's count for nothing.
+#[cfg(x86_desktop)]
+pub fn gray_media(ids: impl IntoIterator<Item = u64>) -> bool {
+   CACHE.read().is_ok_and(|cache| {
+      ids.into_iter()
+         .filter_map(|id| cache.get(id))
+         .any(|entry| entry.shown().iter().any(|item| item.gray))
+   })
+}
+
+/// How plugins recolor a message's body text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyColor {
+   /// A tint, in place of the text's color.
+   Tint(u32),
+   /// A text color, mixed into the text's color by its alpha.
+   Mix(u32, [Option<u32>; 2]),
+}
+
+impl BodyColor {
+   /// The body text color, as GPUI's `0xRRGGBBAA`, that replaces `own`.
+   fn over(self, own: u32) -> u32 {
+      match self {
+         Self::Tint(argb) => argb_to_rgba(argb),
+         Self::Mix(argb, stops) => {
+            let own = Color::from_rgba_u32(own);
+            let mix = |argb| {
+               let [r, g, b, share] = argb_to_rgba(argb).to_be_bytes();
+               own.mix(Color::rgba(r, g, b, own.a), f32::from(share) / 255.0)
+            };
+            crate::elements::gradient::text(mix(argb), stops.map(|stop| stop.map(mix)), None)
+         },
+      }
    }
+}
+
+/// How plugins recolor `message_id`'s body text, for the body detour (called
+/// inside `MessageRow::render`). The last tint wins over every text color.
+fn cached_body_color(message_id: u64) -> Option<BodyColor> {
+   let cache = CACHE.read().ok()?;
+   let items = cache.get(message_id)?.shown();
+   let color = items.iter().rev().find_map(|item| item.tint)
+      .map(BodyColor::Tint)
+      .or_else(|| items.iter().rev().find_map(|item| item.text_color));
+   drop(cache);
+   color
 }
 
 /// Converts plugin ARGB (`0xAARRGGBB`, with `0x00RRGGBB` treated as opaque)
@@ -531,11 +807,29 @@ impl RenderContext {
 std::thread_local! {
    /// The message the render on this thread is drawing, read by header hooks.
    static RENDERING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+   /// The message of the row this thread rendered last.
+   #[cfg(x86_desktop)]
+   static RENDERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether chat rows are wrapped, which a press inside one needs to name its
+/// message: the row's render is hooked and returns an element to wrap.
+#[cfg(x86_desktop)]
+pub fn wraps_chat_rows() -> bool {
+   WRAPS_ROWS.load(Ordering::Acquire) && ORIG_RENDER_ROW.get().is_some()
 }
 
 /// The message id currently being rendered on this thread.
 pub fn current_rendering_message_id() -> u64 {
    RENDERING.with(std::cell::Cell::get)
+}
+
+/// The message whose row was rendered last on this thread. GPUI lays a row out
+/// before it renders the next, so this is the message of a component that
+/// renders while its row is laid out.
+#[cfg(x86_desktop)]
+pub fn last_rendered_message_id() -> u64 {
+   RENDERED.with(std::cell::Cell::get)
 }
 
 /// Locates and hooks Discord's GPUI `MessageRow::render` from `DllMain`.
@@ -618,7 +912,7 @@ fn install_body_tint(
 
    // SAFETY: runs from `prepare` before Discord threads execute;
    // `build_body_detour` forwards all of `build_message_body`'s arguments
-   // (six, or seven from build 2383).
+   // (six, seven from build 2383, eight from 2.0.101989).
    let Some(orig) = (unsafe {
       crate::hook::<BuildMessageBodyFn>(
          image,
@@ -644,16 +938,28 @@ unsafe extern "C" fn build_body_detour(
    s0: u64,
    s1: u64,
    s2: u64,
+   s3: u64,
 ) -> *mut c_void {
    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
       return ptr::null_mut();
    };
    // SAFETY: these are the body builder's own arguments, forwarded verbatim.
-   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
+   unsafe {
+      tinting_body(msg, config, || {
+         crate::edits::building(message_id_of(msg), config, || {
+            orig(msg, config, a2, a3, s0, s1, s2, s3)
+         })
+      })
+   }
 }
 
-/// Runs `build` with the body text colors set to the tint of the message
-/// `msg` views, if it has one.
+/// Whether the message body builder is hooked.
+pub fn tints_body() -> bool {
+   ORIG_BUILD_BODY.get().is_some()
+}
+
+/// Runs `build` with the body text colors plugins asked for the message
+/// `msg` views, if any.
 ///
 /// # Safety
 ///
@@ -668,30 +974,56 @@ unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl F
    // SAFETY: `msg` is Discord's live `&MessageViewData` and `msg_off` was
    // decoded from `build_message_body`'s own `message_id` read.
    let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
-   let Some(argb) = (message_id != 0)
-      .then(|| cached_tint(message_id))
+   let Some(color) = (message_id != 0)
+      .then(|| cached_body_color(message_id))
       .flatten()
    else {
       return build();
    };
 
-   let rgba = argb_to_rgba(argb);
    let base_off = ROW_COLORS_OFFSET.load(Ordering::Relaxed);
    // SAFETY: `config` lives on `MessageRow::render`'s thread-local stack frame;
-   // we temporarily override the two POD `u32` `0xRRGGBBAA` body text color
-   // slots (`row_colors + 0x00` default and `+ 0x34` pending/muted) and restore
-   // them on return.
+   // we temporarily override the POD `u32` `0xRRGGBBAA` body text color at
+   // `row_colors + 0x00` and restore it on return.
    unsafe {
-      let default_ptr = config.cast::<u8>().add(base_off);
-      let muted_ptr = config.cast::<u8>().add(base_off + ROW_COLORS_MUTED_DELTA);
-      let saved_default = default_ptr.cast::<u32>().read_unaligned();
-      let saved_muted = muted_ptr.cast::<u32>().read_unaligned();
-      default_ptr.cast::<u32>().write_unaligned(rgba);
-      muted_ptr.cast::<u32>().write_unaligned(rgba);
+      let color_ptr = config.byte_add(base_off).cast::<u32>();
+      let saved = color_ptr.read_unaligned();
+      color_ptr.write_unaligned(color.over(saved));
       let out = build();
-      default_ptr.cast::<u32>().write_unaligned(saved_default);
-      muted_ptr.cast::<u32>().write_unaligned(saved_muted);
+      color_ptr.write_unaligned(saved);
       out
+   }
+}
+
+/// The id of the message `msg` views, `0` for none.
+///
+/// # Safety
+///
+/// `msg` is null or the body builder's live `&MessageViewData`.
+unsafe fn message_id_of(msg: *const c_void) -> u64 {
+   if msg.is_null() {
+      return 0;
+   }
+   let msg_off = BODY_MSG_ID_OFFSET.load(Ordering::Relaxed);
+   // SAFETY: `msg_off` was decoded from `build_message_body`'s own
+   // `message_id` read.
+   unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) }
+}
+
+/// The body text color `config` gives, as `0xRRGGBBAA`.
+///
+/// # Safety
+///
+/// `config` is the body builder's live config.
+pub unsafe fn body_text_color(config: *const c_void) -> u32 {
+   let base_off = ROW_COLORS_OFFSET.load(Ordering::Relaxed);
+   // SAFETY: `row_colors + 0` is the default text color the builder reads.
+   unsafe {
+      config
+         .cast::<u8>()
+         .add(base_off)
+         .cast::<u32>()
+         .read_unaligned()
    }
 }
 
@@ -745,6 +1077,8 @@ unsafe extern "C" fn render_row_detour(
       }
    }
    let prev = RENDERING.with(|slot| slot.replace(message_id));
+   #[cfg(x86_desktop)]
+   RENDERED.with(|slot| slot.set(message_id));
    // SAFETY: forwards all arguments verbatim to the original
    // `MessageRow::render`.
    let out = unsafe {
@@ -759,12 +1093,17 @@ unsafe extern "C" fn render_row_detour(
 }
 
 /// Wraps the row `sret` rendered for `message_id` with the accessories
-/// plugins returned for it.
+/// plugins returned for it, then listens for clicks on all of it, so a click
+/// on an accessory reaches plugins as a click on its message.
 fn decorate(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
    if message_id == 0 || !WRAPS_ROWS.load(Ordering::Acquire) {
       return;
    }
+   add_accessories(sret, message_id, render);
    double_click::wrap_row(sret, message_id);
+}
+
+fn add_accessories(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
    if !active() {
       return;
    }
@@ -774,17 +1113,32 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
    };
 
    let tint = items.iter().rev().find_map(|item| item.tint);
-   let lines = items
+   let row = items.iter().rev().find_map(|item| item.row);
+   // A message without a header draws its `message-header` pieces as one row,
+   // icons included, under the content, and its `message-mark` pieces beside
+   // its text.
+   let (header, mut lines): (Vec<_>, Vec<_>) = items
       .into_iter()
-      .filter(|item| !item.text.is_empty())
-      .map(|item| (item.text, item.color))
-      .collect::<Vec<_>>();
-   if lines.is_empty() && tint.is_none() {
+      .partition(|item| item.header != Header::No);
+   let (marks, header): (Vec<_>, Vec<_>) = header
+      .into_iter()
+      .partition(|item| item.header == Header::Mark);
+   let pieces = |items: &[RenderedAccessory]| {
+      items
+         .iter()
+         .map(RenderedAccessory::piece)
+         .collect::<Vec<_>>()
+   };
+   let (header, marks) = (pieces(&header), pieces(&marks));
+   lines.retain(|item| !item.text.is_empty() || (item.owner.is_some() && !item.icons.is_empty()));
+   if lines.is_empty() && header.is_empty() && marks.is_empty() && tint.is_none() && row.is_none() {
       return;
    }
 
    let _ = std::panic::catch_unwind(|| {
-      gpui::wrap_with_accessories(sret, &lines, tint);
+      gpui::with_app(render.app, || {
+         gpui::wrap_with_accessories(sret, &header, &marks, message_id, &lines, tint, row);
+      });
    });
 }
 
@@ -805,8 +1159,8 @@ pub fn install_optimistic_delete(image: &Image<'static>, ix: &crate::located::La
    .map(|found| found.hooked(crate::X86_CODE));
    let (funcs, ids) = match found {
       Ok(Some(hooked)) => hooked,
-      // 2.0.100825 deletes a message once the server confirms it, so the
-      // `MESSAGE_DELETE` hooks see every delete and nothing is left to hook.
+      // 2498 and 2.0.100825 delete your own message through pending actions,
+      // which `pending_delete` hooks.
       Ok(None) => {
          log::info!(
             "desktop accessories: no same-client optimistic delete outside ephemeral dismissals"
@@ -948,11 +1302,70 @@ mod tests {
    use super::*;
 
    #[test]
+   fn message_pieces_keep_their_original_hits_and_styles() {
+      for (place, header) in [
+         (Decoration::MessageContent, Header::No),
+         (Decoration::MessageContentMarkup, Header::No),
+         (Decoration::MessageHeader, Header::Piece),
+         (Decoration::MessageMark, Header::Mark),
+      ] {
+         let rendered = Rendered {
+            priority:  3,
+            tint:      Some(17),
+            decorator: 9,
+            pieces:    [0, 2]
+               .map(|index| {
+                  Piece {
+                     index,
+                     text: format!("piece {index}\nsecond line"),
+                     color: Some(index + 10),
+                     icons: Vec::new(),
+                  }
+               })
+               .into(),
+         };
+         let mut items = Vec::new();
+         RenderedAccessory::extend_message(&mut items, place, rendered, 123);
+         assert_eq!(items.len(), 2);
+         for (item, index) in items.iter().zip([0, 2]) {
+            assert_eq!(item.header, header);
+            assert_eq!(
+               item.markup.is_some(),
+               place == Decoration::MessageContentMarkup
+            );
+            assert_eq!(item.text, format!("piece {index}\nsecond line"));
+            assert_eq!(item.color, Some(index + 10));
+            assert_eq!(
+               item.piece().owner,
+               Some(DecorationHit {
+                  decorator: 9,
+                  piece:     index,
+               })
+            );
+         }
+      }
+   }
+
+   #[test]
    fn argb_to_rgba_preserves_channels_and_alpha() {
       assert_eq!(argb_to_rgba(0xFFF2_3F43), 0xF23F_43FF);
       assert_eq!(argb_to_rgba(0x8058_65F2), 0x5865_F280);
       assert_eq!(argb_to_rgba(0x00F2_3F43), 0xF23F_43FF);
       assert_eq!(argb_to_rgba(0), 0);
+   }
+
+   #[test]
+   fn text_color_mixes_into_the_theme_text_by_its_alpha() {
+      let theme = 0xDBDE_E1FF;
+      // 0x4D is 30% of 255: each channel moves 30% of the way to red.
+      assert_eq!(BodyColor::Mix(0x4DFF_0000, [None; 2]).over(theme), 0xE69B_9DFF);
+      assert_eq!(BodyColor::Mix(0xFFFF_0000, [None; 2]).over(theme), 0xFF00_00FF);
+      // No alpha counts as opaque, as for every plugin color.
+      assert_eq!(BodyColor::Mix(0x00FF_0000, [None; 2]).over(theme), 0xFF00_00FF);
+      // The text keeps its own alpha.
+      assert_eq!(BodyColor::Mix(0xFF00_FF00, [None; 2]).over(0x1020_3080), 0x00FF_0080);
+      // A tint ignores the theme's color.
+      assert_eq!(BodyColor::Tint(0xFF00_FF00).over(theme), 0x00FF_00FF);
    }
 }
 

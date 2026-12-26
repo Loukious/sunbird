@@ -7,7 +7,6 @@ pub mod native;
 pub mod themes;
 pub mod ui;
 
-#[cfg(all(windows, x86_desktop))] use std::collections::HashSet;
 use std::{
    cell::RefCell,
    collections::HashMap,
@@ -24,7 +23,6 @@ use rquickjs::{
 use crate::{
    accessories,
    context_menu,
-   double_click,
    emoji,
    holds,
    js::{
@@ -41,10 +39,61 @@ use crate::{
    },
    members::Place,
    server_tooltip,
-   shortcuts,
    sticker,
    toolbar,
 };
+
+/// What a floating panel's plugin asked to hear about it. The panel itself
+/// lives in `crate::floating_panels`, which only knows ids.
+pub struct PanelHandlers<'js> {
+   /// The plugin that opened it, so unloading one takes its panels with it.
+   pub plugin:      String,
+   pub on_close:    Option<Function<'js>>,
+   pub on_move:     Option<Function<'js>>,
+   pub on_minimize: Option<Function<'js>>,
+}
+
+/// The `phoenix.ui.openPage` page on screen and the plugin that opened it,
+/// which unloading that plugin closes.
+pub struct OpenPage {
+   pub plugin: String,
+   /// The modal's id, which closes it.
+   pub modal:  u64,
+   /// The id its sections are keyed by, which frees their boxes.
+   pub page:   u64,
+}
+
+/// Which kind of section a handler belongs to, so a report is only run by
+/// the handler of the kind that sent it: a plugin can put something else in
+/// a section's place while its drag or its keystroke is still in flight.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ControlKind {
+   /// A track, with its scale and thumb count, so a drag of another track in
+   /// this place cannot hand its numbers to this one.
+   Track(crate::slider::Shape),
+   Toggle,
+   Text,
+   /// A select, with a hash of the values its menu offers.
+   Pick(u64),
+}
+
+/// A page's or panel's section handler.
+pub struct SectionHandler<'js> {
+   pub plugin: String,
+   pub kind:   ControlKind,
+   pub func:   Function<'js>,
+}
+
+/// What a floating panel's header item presses.
+pub struct HeaderPress<'js> {
+   pub plugin: String,
+   pub func:   Function<'js>,
+   /// The number of the header row it was handed in, so a press on a row an
+   /// update replaced runs nothing.
+   pub header: u64,
+}
+
+type ShortcutHandler<'js> = (u64, String, Option<Shortcut>, Function<'js>);
 
 /// What plugins registered with the desktop UI, kept in the runtime's userdata
 /// next to the core's registry.
@@ -64,25 +113,40 @@ pub struct Desktop<'js> {
    pub actions:          RefCell<Vec<DesktopAction<'js>>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
    pub page_buttons:     RefCell<HashMap<u64, (u64, String, Function<'js>)>>,
+   /// The handler of a page's or floating panel's track, switch, field or
+   /// select, keyed by page and place so a drag or keystroke keeps one
+   /// callback across the redraws it causes.
+   pub page_controls:    RefCell<HashMap<(u64, usize), SectionHandler<'js>>>,
+   /// What a floating panel's header items press, by panel and place, with
+   /// the number of the row they were handed in so a press queued against an
+   /// older row runs nothing. Apart from `page_controls`, since a header is
+   /// replaced on its own.
+   pub panel_headers:    RefCell<HashMap<(u64, usize), HeaderPress<'js>>>,
    /// `phoenix.ui.notify` `onPress` callbacks, keyed by banner ID.
    pub notices:          RefCell<HashMap<u64, (String, Function<'js>)>>,
+   /// `phoenix.ui.showFloatingPanel` panels, keyed by floating panel id.
+   pub floating_panels:  RefCell<HashMap<u64, PanelHandlers<'js>>>,
+   /// The newest `phoenix.ui.openPage` page: a page replaces the one before.
+   pub open_page:        RefCell<Option<OpenPage>>,
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
    /// no picker presses to give them, only the unlock they turn on.
    pub emoji_pickers:    RefCell<Vec<(u64, String)>>,
    /// `phoenix.messages.onStickerPick` handlers by id and plugin.
    pub sticker_pickers:  RefCell<Vec<(u64, String, Function<'js>)>>,
-   #[cfg(all(windows, x86_desktop))]
-   stream_quality:    RefCell<HashSet<String>>,
    /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
    pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// `phoenix.ui.onEvent("rowClick")` handlers by id and plugin.
+   pub row_clicks:       RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
    pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addComposerButton` presses by id and plugin.
    pub composer_buttons: RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addServerListButton` presses by id and plugin.
    pub rail_buttons:     RefCell<Vec<(u64, String, Function<'js>)>>,
-   /// `phoenix.ui.addShortcut` handlers by id and plugin.
-   pub shortcuts:        RefCell<Vec<(u64, String, Shortcut, Function<'js>)>>,
+   /// `phoenix.ui.setFolderIcon` pictures by id and plugin.
+   pub folder_icons:     RefCell<Vec<(u64, String)>>,
+   /// Global bindings are matched by ID on Windows, focused ones by chord.
+   pub shortcuts:        RefCell<Vec<ShortcutHandler<'js>>>,
    /// `phoenix.ui.addUserPanel` panels by id and plugin.
    pub user_panels:      RefCell<Vec<(u64, String)>>,
    /// The presses of those panels' buttons.
@@ -113,22 +177,20 @@ pub fn stream_quality<'js>(
    plugin: &str,
    api: &Object<'js>,
 ) -> rquickjs::Result<()> {
-   if !crate::stream_quality::available() {
+   if !crate::stream::ready() {
       return Ok(());
    }
    let owner = plugin.to_owned();
+   let held = std::cell::Cell::new(None);
    let quality = Object::new(ctx.clone())?;
    quality.set(
       "setAdditionalPresets",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>, enabled: bool| {
-         if let Some(registry) = ctx.userdata::<Desktop<'_>>() {
-            let mut owners = registry.stream_quality.borrow_mut();
-            if enabled {
-               owners.insert(owner.clone());
-            } else {
-               owners.remove(&owner);
-            }
-            crate::stream_quality::unlock(!owners.is_empty());
+      Function::new(ctx.clone(), move |enabled: bool| {
+         if let Some(id) = held.take() {
+            holds::release(id);
+         }
+         if enabled {
+            held.set(holds::take(&owner, holds::Hold::StreamQuality));
          }
       })?,
    )?;
@@ -145,7 +207,7 @@ pub fn screenshare<'js>(ctx: &Ctx<'js>, plugin: &str, api: &Object<'js>) -> rqui
    let video = stream::video_available();
    let frame_drop = stream::frame_drop_available();
    let pacer = stream::pacer_available();
-   let audio = crate::stream_audio::available();
+   let audio = stream::audio_available();
    if !(video || frame_drop || pacer || audio) {
       return Ok(());
    }
@@ -161,7 +223,7 @@ pub fn screenshare<'js>(ctx: &Ctx<'js>, plugin: &str, api: &Object<'js>) -> rqui
          Function::new(ctx.clone(), stream::configure_encoder)?,
       )?;
    }
-   if stream::keyframe_available() {
+   if stream::encoder_available() {
       screen.set(
          "setKeyframeIntervalMs",
          Function::new(ctx.clone(), stream::set_keyframe_interval)?,
@@ -171,7 +233,7 @@ pub fn screenshare<'js>(ctx: &Ctx<'js>, plugin: &str, api: &Object<'js>) -> rqui
       screen.set(
          "configureAudio",
          Function::new(ctx.clone(), |kbps: u32, channels: String| {
-            crate::stream_audio::configure(kbps, &channels)
+            stream::configure_audio(kbps, &channels)
          })?,
       )?;
    }
@@ -192,29 +254,21 @@ pub fn screenshare<'js>(ctx: &Ctx<'js>, plugin: &str, api: &Object<'js>) -> rqui
 
 #[cfg(all(windows, x86_desktop))]
 pub fn voice_quality<'js>(ctx: &Ctx<'js>, plugin: &str, api: &Object<'js>) -> rquickjs::Result<()> {
-   use crate::voice_quality::CaptureChannels;
    if plugin != "voice-quality" {
       return Ok(());
    }
    let controls = crate::voice_quality::controls();
    let quality = Object::new(ctx.clone())?;
    quality.set("bitrate", controls.bitrate)?;
-   quality.set(
-      "channels",
-      controls.channels != CaptureChannels::Unavailable,
-   )?;
-   quality.set(
-      "forceStereo",
-      controls.channels == CaptureChannels::MonoAndStereo,
-   )?;
-   quality.set("sampleRate", controls.sample_rate)?;
-   if crate::voice_quality::high_pass_available() {
+   quality.set("channels", controls.capture_caps)?;
+   quality.set("forceStereo", controls.stereo)?;
+   quality.set("captureCaps", controls.capture_caps)?;
+   quality.set("sampleRate", controls.capture_caps)?;
+   if crate::voice_quality::microphone_available() {
       quality.set(
          "setHighPassBypass",
          Function::new(ctx.clone(), crate::voice_quality::set_high_pass)?,
       )?;
-   }
-   if crate::voice_quality::microphone_gain_available() {
       quality.set(
          "setMicrophoneGain",
          Function::new(ctx.clone(), crate::voice_quality::set_microphone_gain)?,
@@ -230,6 +284,17 @@ pub fn voice_quality<'js>(ctx: &Ctx<'js>, plugin: &str, api: &Object<'js>) -> rq
       )?,
    )?;
    api.set("voiceQuality", quality)
+}
+
+/// Puts Discord's own screen-share and voice settings back once the plugin
+/// that changes them is gone.
+#[cfg(all(windows, x86_desktop))]
+fn unload_media(name: &str) {
+   match name {
+      "better-screenshare" => crate::stream_quality::reset(),
+      "voice-quality" => crate::voice_quality::reset(),
+      _ => {},
+   }
 }
 
 /// Drops the server tooltip lines `name` added, and repaints the tooltip on
@@ -254,23 +319,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       return;
    };
    #[cfg(all(windows, x86_desktop))]
-   {
-      if name == "better-screenshare" {
-         crate::stream_quality::reset_video();
-         crate::stream_quality::configure_encoder(0, 0);
-         crate::stream_quality::set_keyframe_interval(0);
-         crate::stream_audio::reset();
-         crate::stream_quality::set_frame_drop(false);
-         crate::stream_quality::set_pacer_drain(0);
-      }
-      if name == "voice-quality" {
-         crate::voice_quality::reset();
-      }
-      let mut owners = registry.stream_quality.borrow_mut();
-      if owners.remove(name) {
-         crate::stream_quality::unlock(!owners.is_empty());
-      }
-   }
+   unload_media(name);
    let mut list = registry.accessories.borrow_mut();
    let before = list.len();
    list.retain(|entry| entry.plugin != name);
@@ -312,6 +361,30 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       .borrow_mut()
       .retain(|_, (plugin, _)| plugin != name);
    crate::notices::remove_plugin(name);
+   registry
+      .floating_panels
+      .borrow_mut()
+      .retain(|_, handlers| handlers.plugin != name);
+   registry
+      .page_controls
+      .borrow_mut()
+      .retain(|_, handler| handler.plugin != name);
+   registry
+      .panel_headers
+      .borrow_mut()
+      .retain(|_, press| press.plugin != name);
+   crate::floating_panels::close_owner(name);
+   // A page left open would show controls whose handlers are gone, and
+   // `close_page` also takes it out from under a dialog.
+   let page = registry
+      .open_page
+      .borrow_mut()
+      .take_if(|page| page.plugin == name);
+   if let Some(page) = page
+      && crate::modal::close_page(page.modal)
+   {
+      crate::modal::recycle_page_later(Some(page.page), &[]);
+   }
 
    let mut pickers = registry.emoji_pickers.borrow_mut();
    pickers.retain(|(_, plugin)| plugin != name);
@@ -321,10 +394,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    registry.sticker_pickers.borrow_mut().retain(|(_, plugin, _)| plugin != name);
    sticker::set_active(!registry.sticker_pickers.borrow().is_empty());
 
-   let mut taps = registry.double_taps.borrow_mut();
-   taps.retain(|(_, plugin, _)| plugin != name);
-   double_click::set_active(!taps.is_empty());
-   drop(taps);
+   registry.double_taps.borrow_mut().retain(|(_, plugin, _)| plugin != name);
+   registry.row_clicks.borrow_mut().retain(|(_, plugin, _)| plugin != name);
+   ui::refresh_row_clicks(&registry);
 
    registry
       .header_buttons
@@ -339,18 +411,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
 
    ui::unload_composer_buttons(&registry, name);
    ui::unload_rail_buttons(&registry, name);
+   ui::unload_folder_icons(&registry, name);
 
-   registry
-      .shortcuts
-      .borrow_mut()
-      .retain(|(_, plugin, shortcut, _)| {
-         let held = plugin == name;
-         if held {
-            shortcuts::release(shortcut);
-         }
-         !held
-      });
-
+   ui::unload_shortcuts(&registry, name);
    ui::unload_user_panels(&registry, name);
    crate::views::remove(None, name);
 

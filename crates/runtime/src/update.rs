@@ -41,6 +41,8 @@ use crate::{
 /// This build's version, `<UTC commit date>-<short hash>` (`build.rs`).
 pub const VERSION: &str = env!("PHOENIX_VERSION");
 pub const SITE: &str = "https://sunbird.tools/";
+/// A separately published build must not mix in the upstream launchers or pins.
+pub const CUSTOM_SITE: bool = option_env!("SUNBIRD_UPDATE_URL").is_some();
 /// The stable channel's assets. Every channel's URL is built from this by
 /// [`Channel::assets`]; use [`assets`] for the running install's.
 pub const ASSETS: &str = match option_env!("SUNBIRD_UPDATE_URL") {
@@ -223,7 +225,9 @@ fn discord_builds_with(
    get: impl Fn(&str) -> Result<Vec<u8>, crate::fetch::FetchError>,
 ) -> Result<Vec<u8>, crate::fetch::FetchError> {
    match get(&channel.discord_builds()) {
-      Err(crate::fetch::FetchError::Status { status: 404, .. }) if channel == Channel::Stable => {
+      Err(crate::fetch::FetchError::Status { status: 404, .. })
+         if !CUSTOM_SITE && channel == Channel::Stable =>
+      {
          get(DISCORD_BUILDS)
       },
       other => other,
@@ -311,10 +315,13 @@ impl LoaderUpdates {
       Some(path.as_ref().map_or_else(
          || "Development build: loader updates are off".to_owned(),
          |path| {
-            format!(
-               "Development build ({}): loader updates are off",
-               path.display()
-            )
+            let path = path.to_string_lossy();
+            // The Windows launcher passes the path `canonicalize` gives.
+            let path = path
+               .strip_prefix(r"\\?\")
+               .filter(|path| !path.starts_with("UNC"))
+               .unwrap_or(&path);
+            format!("Development build ({path}): loader updates are off")
          },
       ))
    }
@@ -340,14 +347,23 @@ fn offered(loader: &str, running: &str, channel: Channel, updates: &LoaderUpdate
 
 #[derive(serde::Deserialize)]
 pub(crate) struct Site {
-   loader:        String,
+   #[serde(skip)]
+   registry:        crate::plugin_registry::Releases,
+   loader:          String,
    #[serde(default)]
-   loader_crcs:   BTreeMap<String, u32>,
+   loader_crcs:     BTreeMap<String, u32>,
    #[serde(default)]
-   launcher_crcs: BTreeMap<String, u32>,
-   plugins:       BTreeMap<String, u32>,
+   launcher_crcs:   BTreeMap<String, u32>,
+   plugins:         BTreeMap<String, u32>,
    #[serde(default)]
-   wasm_plugins:  BTreeMap<String, u32>,
+   wasm_plugins:    BTreeMap<String, u32>,
+   /// Each plugin's `version`, which decides whether it updates.
+   #[serde(default)]
+   plugin_versions: BTreeMap<String, String>,
+   /// Each plugin's `min-discord`, so an update the running Discord is too
+   /// old for waits instead of replacing a copy that runs.
+   #[serde(default, rename = "plugin_min_discord")]
+   min_discord:     BTreeMap<String, String>,
    /// Discord builds this loader no longer runs on, and the older release
    /// the launchers install for each (`web/tools/bundle-plugins.ts`).
    #[serde(default)]
@@ -361,16 +377,67 @@ pub struct DiscordLoader {
    pub release: String,
    /// Its loader version, what [`VERSION`] reads in it.
    pub version: String,
+   /// Its loader's CRC-32 for each `distros` key it serves. A platform
+   /// missing here still pins the build, so its newest loader runs on it.
+   pub crcs:    BTreeMap<String, u32>,
 }
 
 impl Site {
+   /// Whether this is a fork's site still on an older loader. Its plugins ship
+   /// with the loader, so they are older too, which their CRCs don't say.
+   fn is_behind(&self) -> bool {
+      CUSTOM_SITE && self.loader.as_str() < VERSION
+   }
+
    pub(crate) fn fetch() -> Result<Self, String> {
       let body =
          crate::fetch::get(&format!("{}version.json", assets())).map_err(|err| err.to_string())?;
-      serde_json::from_slice(&body).map_err(|err| format!("version.json: {err}"))
+      let mut site: Self =
+         serde_json::from_slice(&body).map_err(|err| format!("version.json: {err}"))?;
+      site.registry = crate::plugin_registry::fetch();
+      Ok(site)
+   }
+
+   /// The CRC-32 of the site's copy of plugin `name` when it should replace
+   /// the installed one, which declares `version` and whose code has CRC-32
+   /// `running`, and whether the site's copy is a component.
+   fn update_for(
+      &self,
+      name: &str,
+      version: Option<&str>,
+      running: Option<u32>,
+      wasm: bool,
+   ) -> Option<(u32, bool)> {
+      let component = self.wasm_plugins.get(name);
+      // A site that lists only the JS build predates the component, so a
+      // component never goes back to it.
+      if component.is_none() && wasm {
+         return None;
+      }
+      let &crc = component.or_else(|| self.plugins.get(name))?;
+      if running.is_none_or(|running| running == crc) {
+         return None;
+      }
+      if let Some(listed) = self.plugin_versions.get(name)
+         && let Some(running) = version
+         && newer_version(listed, running) == Some(false)
+      {
+         return None;
+      }
+      Some((crc, component.is_some()))
    }
 
    pub(crate) fn selected(&self, name: &str) -> Result<crate::Code, String> {
+      if let Some(release) = self.registry.available.get(name)
+         && let Some(download) = &release.item.download
+      {
+         return crate::repos::fetch_verified(download)
+            .map(crate::Code::Wasm)
+            .map_err(|e| e.to_string());
+      }
+      if self.registry.names.contains(name) {
+         return Err(format!("{name} is incompatible with this Sunbird build"));
+      }
       if outdated(&self.loader) {
          return Err(format!("update Sunbird to {} first", self.loader));
       }
@@ -391,7 +458,8 @@ pub struct Update {
    pub loader:      Option<String>,
    /// Expected CRC-32 for each loader binary listed in `version.json`.
    pub loader_crcs: BTreeMap<String, u32>,
-   /// Installed plugins whose code differs from the site's.
+   /// Installed plugins the site has a newer version of, or other code for
+   /// when either side has no version [`newer_version`] reads.
    pub plugins:     Vec<String>,
    /// Expected CRC-32 for each plugin in [`Self::plugins`].
    pub plugin_crcs: BTreeMap<String, u32>,
@@ -407,6 +475,8 @@ pub struct Update {
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct Listed {
    pub name:        String,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub version:     Option<String>,
    pub description: String,
    #[serde(default)]
    pub warning:     Option<String>,
@@ -585,34 +655,70 @@ pub fn fetch_catalog() {
       }
       *catalog = Catalog::Loading;
    }
-   thread::spawn(|| {
-      let fetched = crate::fetch::get(&format!("{}plugins/index.json", assets()))
-         .map_err(|err| err.to_string())
-         .and_then(|body| {
-            serde_json::from_slice::<Vec<Listed>>(&body).map_err(|err| err.to_string())
-         });
-      *CATALOG.lock().unwrap_or_else(PoisonError::into_inner) = match fetched {
-         Ok(listed) => Catalog::Loaded(listed),
-         Err(err) => {
-            log::info!("plugin list: {err}");
-            Catalog::Failed(err)
-         },
-      };
-      crate::refresh_settings();
-   });
+   thread::spawn(load_catalog);
+}
+
+/// The site's plugin list, fetched now unless it is loaded already.
+#[must_use]
+pub fn catalog_now() -> Catalog {
+   match catalog() {
+      Catalog::Loaded(listed) => Catalog::Loaded(listed),
+      _ => load_catalog(),
+   }
+}
+
+fn load_catalog() -> Catalog {
+   let fetched = crate::fetch::get(&format!("{}plugins/index.json", assets()))
+      .map_err(|err| err.to_string())
+      .and_then(|body| serde_json::from_slice::<Vec<Listed>>(&body).map_err(|err| err.to_string()));
+   let mut releases = crate::plugin_registry::fetch();
+   let fetched = if releases.names.is_empty() {
+      fetched
+   } else {
+      let mut listed = fetched.unwrap_or_default();
+      listed.retain(|item| !releases.names.contains(&item.name));
+      releases.unconfirmed.append(&mut releases.available);
+      listed.extend(
+         releases
+            .unconfirmed
+            .into_values()
+            .map(|release| release.item),
+      );
+      listed.sort_by(|a, b| a.name.cmp(&b.name));
+      Ok(listed)
+   };
+   let catalog = match fetched {
+      Ok(listed) => Catalog::Loaded(listed),
+      Err(err) => {
+         log::info!("plugin list: {err}");
+         Catalog::Failed(err)
+      },
+   };
+   *CATALOG.lock().unwrap_or_else(PoisonError::into_inner) = catalog.clone();
+   crate::refresh_settings();
+   catalog
 }
 
 /// Installs a plugin the site lists. Site plugins can call API an older loader
 /// lacks, so they wait until the loader is current.
 pub fn install_listed(name: &str) -> Result<crate::installer::Installed, crate::Error> {
+   let item = match catalog() {
+      Catalog::Loaded(listed) => listed.into_iter().find(|item| item.name == name),
+      _ => None,
+   };
+   if let Some(download) = item.as_ref().and_then(|entry| entry.download.as_ref()) {
+      let bytes = crate::repos::fetch_verified(download)?;
+      return crate::add(name.to_owned(), bytes, &download.url, None);
+   }
    if let Some(version) = found().and_then(|update| update.loader) {
       return Err(crate::Error::LoaderOutdated { version });
    }
-   let wasm = matches!(catalog(), Catalog::Loaded(listed) if listed
-      .iter()
-      .any(|plugin| plugin.name == name && plugin.format == Format::Wasm));
-   let format = if wasm { Format::Wasm } else { Format::Js };
-   crate::install(&format!("{}plugins/{name}.{}", assets(), format.extension()))
+   let format = item.map_or(Format::Js, |entry| entry.format);
+   crate::install(&format!(
+      "{}plugins/{name}.{}",
+      assets(),
+      format.extension()
+   ))
 }
 
 /// Installs `item` from the catalog that lists it: the site's, or the
@@ -628,7 +734,47 @@ pub fn install_item(item: &Listed) -> Result<crate::installer::Installed, crate:
 /// Versions are `<UTC date>-<hash>`, which sort by date first as strings.
 #[must_use]
 pub fn outdated(min_sunbird: &str) -> bool {
-   min_sunbird > VERSION
+   // An unversioned build (`0`, as Nix checks build) comes from this tree's
+   // own source, which has whatever a plugin beside it needs.
+   VERSION != "0" && min_sunbird > VERSION
+}
+
+/// Whether a plugin that needs Discord's source from day `min_discord` on is
+/// held back on the running Discord.
+///
+/// The day is [`crate::Platform::discord_date`]'s, which unlike a build number
+/// keeps one meaning across Discord's version schemes and platforms.
+#[must_use]
+pub fn discord_outdated(min_discord: &str) -> bool {
+   crate::platform()
+      .and_then(<dyn crate::Platform>::discord_date)
+      .is_some_and(|running| older_than(&running, min_discord))
+}
+
+/// Whether day `running` is before day `min`. A day either can't be read as
+/// holds nothing back, so a Discord that changed its release string still
+/// runs every plugin.
+fn older_than(running: &str, min: &str) -> bool {
+   // Fixed-width days sort by date as strings.
+   is_day(running) && is_day(min) && running < min
+}
+
+/// Whether `date` is a `YYYY-MM-DD` day, as `sunbird_sdk::plugin` checks
+/// `min_discord`.
+fn is_day(date: &str) -> bool {
+   let number = |part: &str, len: usize| {
+      (part.len() == len && part.bytes().all(|b| b.is_ascii_digit()))
+         .then(|| part.parse::<u16>().ok())
+         .flatten()
+   };
+   match date.split('-').collect::<Vec<_>>()[..] {
+      [year, month, day] => {
+         number(year, 4).is_some()
+            && number(month, 2).is_some_and(|month| (1..=12).contains(&month))
+            && number(day, 2).is_some_and(|day| (1..=31).contains(&day))
+      },
+      _ => false,
+   }
 }
 
 /// Asks the site what this install lacks, and remembers it for [`found`].
@@ -637,7 +783,13 @@ fn query() -> Result<Option<Update>, String> {
    let site = Site::fetch()?;
    let kept = crate::platform()
       .and_then(<dyn crate::Platform>::discord_build)
-      .and_then(|build| site.discord_loaders.get(&build).cloned());
+      .and_then(|running| {
+         site
+            .discord_loaders
+            .get(&running.build)
+            .filter(|loader| loader.crcs.contains_key(running.distro))
+            .cloned()
+      });
    // On a Discord build the site's newest loader no longer runs on, the
    // launcher keeps the loader it lists for it, and the site's plugins are
    // the newest loader's.
@@ -646,8 +798,8 @@ fn query() -> Result<Option<Update>, String> {
    // A development build is never offered the site's loader, but the site's
    // plugins may need it, so each changed one is checked for what it declares.
    let screen = updates.development() && wanted(&site.loader, VERSION, channel);
-   let loader =
-      (kept.is_none() && offered(&site.loader, VERSION, channel, &updates)).then_some(site.loader);
+   let loader = (kept.is_none() && offered(&site.loader, VERSION, channel, &updates))
+      .then(|| site.loader.clone());
    // Plugins come along with an in-app loader update, so one tap brings both.
    // Elsewhere the site's plugins would run on this older loader, so they wait
    // for the new one.
@@ -668,33 +820,53 @@ fn query() -> Result<Option<Update>, String> {
    // the site ships one of the same name.
    let sources = crate::repos::sources();
    let mut from_repos = Vec::new();
-   for plugin in running {
+   let mut origins = BTreeMap::new();
+   for plugin in running.into_iter().filter(|plugin| plugin.state.supported()) {
       if let Some(repo) = sources.get(&plugin.name) {
          from_repos.push((plugin.name, repo.clone()));
          continue;
       }
-      let component = site.wasm_plugins.get(&plugin.name);
-      // A site that lists only the JS build predates the component, so a
-      // running component never goes back to it.
-      if component.is_none() && crate::runs_wasm(&plugin.name) {
+      if let Some(release) = site.registry.available.get(&plugin.name) {
+         if let Some(running) = plugin.header.version.as_deref().and_then(plugin_version)
+            && release.version.cmp_precedence(&running).is_gt()
+            && let Some(download) = &release.item.download
+         {
+            wasm.insert(plugin.name.clone());
+            plugin_crcs.insert(plugin.name.clone(), release.crc);
+            origins.insert(plugin.name.clone(), download.clone());
+            plugins.push(plugin.name);
+         }
          continue;
       }
-      let Some(&crc) = component.or_else(|| site.plugins.get(&plugin.name)) else {
+      if site.registry.names.contains(&plugin.name) || site.is_behind() {
+         continue;
+      }
+      let Some((crc, component)) = site.update_for(
+         &plugin.name,
+         plugin.header.version.as_deref(),
+         crate::code_crc(&plugin.name),
+         crate::runs_wasm(&plugin.name),
+      ) else {
          continue;
       };
-      if crate::code_crc(&plugin.name).is_none_or(|running| running == crc) {
+      if screen && needs_newer_loader(&plugin.name, component, crc) {
          continue;
       }
-      if screen && needs_newer_loader(&plugin.name, component.is_some(), crc) {
+      if let Some(min) = site.min_discord.get(&plugin.name)
+         && discord_outdated(min)
+      {
+         log::info!(
+            "{}'s update needs a Discord build from {min}, held back",
+            plugin.name
+         );
          continue;
       }
-      if component.is_some() {
+      if component {
          wasm.insert(plugin.name.clone());
       }
       plugin_crcs.insert(plugin.name.clone(), crc);
       plugins.push(plugin.name);
    }
-   let mut origins = BTreeMap::new();
    for newer in crate::repos::updates(&from_repos) {
       if newer.wasm {
          wasm.insert(newer.name.clone());
@@ -718,6 +890,27 @@ fn query() -> Result<Option<Update>, String> {
       .clone_from(&update);
    crate::refresh_settings();
    Ok(update)
+}
+
+/// Older manifests also use a leading v or omit trailing zero components.
+fn plugin_version(version: &str) -> Option<semver::Version> {
+   let version = version.trim();
+   let version = version.strip_prefix('v').unwrap_or(version);
+   semver::Version::parse(version).ok().or_else(|| {
+      if !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+         return None;
+      }
+      let suffix = if version.contains('.') { ".0" } else { ".0.0" };
+      semver::Version::parse(&format!("{version}{suffix}")).ok()
+   })
+}
+
+/// Unparseable versions leave legacy site and repository updates to the CRC.
+#[must_use]
+pub fn newer_version(listed: &str, running: &str) -> Option<bool> {
+   let listed = plugin_version(listed)?;
+   let running = plugin_version(running)?;
+   Some(listed.cmp_precedence(&running).is_gt())
 }
 
 /// Whether the site's copy of plugin `name` declares a `min-sunbird` newer
@@ -779,7 +972,7 @@ pub fn download_verified(asset: &str, magic: &[u8], expected_crc: u32) -> Result
 
 /// [`download_verified`] from the latest GitHub release instead of the site.
 pub fn download_released(asset: &str, magic: &[u8], expected_crc: u32) -> Result<Vec<u8>, String> {
-   if option_env!("SUNBIRD_UPDATE_URL").is_some() {
+   if CUSTOM_SITE {
       return download_verified(asset, magic, expected_crc);
    }
    let bytes = crate::fetch::get(&format!("{RELEASES}{asset}"))
@@ -855,6 +1048,25 @@ fn announce(update: &Update) {
 
 /// [`check`] on this thread, for callers with more to do once it answers.
 pub fn check_and_notify() {
+   check_and_notify_with(false);
+}
+
+/// Whether `update` is only newer plugins, with no new loader. Plugins
+/// update and reload while Discord runs, so these need no tap; a new loader
+/// still waits for one.
+const fn plugin_only(update: &Update) -> bool {
+   update.loader.is_none() && !update.plugins.is_empty()
+}
+
+/// [`check_and_notify`] for launchers that update plugins on their own.
+///
+/// An update of plugins alone is applied straight away (hot-reloading them);
+/// anything with a newer loader is still offered for the user to take.
+pub fn check_and_apply_plugins() {
+   check_and_notify_with(true);
+}
+
+fn check_and_notify_with(apply_plugins: bool) {
    let Ok(Some(update)) = query_logged() else {
       return;
    };
@@ -866,7 +1078,13 @@ pub fn check_and_notify() {
          platform.notify(Notice::PluginsUpdated(&restored));
       }
    }
-   if let Some(update) = found() {
+   let Some(update) = found() else {
+      return;
+   };
+   if apply_plugins && plugin_only(&update) {
+      log::info!("updating plugins on launch: {:?}", update.plugins);
+      apply_found(update);
+   } else {
       announce(&update);
    }
 }
@@ -935,73 +1153,91 @@ pub fn apply() {
          crate::toast("Sunbird is up to date");
          return;
       };
-      // The site's plugins are built against its loader and can call API this
-      // one lacks, so with a loader update they wait in `plugins.next/` for it.
-      if let Some(version) = &update.loader
-         && let Some(platform) = crate::platform()
-      {
-         if platform.loader_updates().in_app() {
-            platform.update_loader(slot, version, &update);
-            return;
-         }
-         let msg = format!(
-            "Sunbird {version} is available, {}.",
-            platform.loader_update_hint()
-         );
-         slot.finish(Some(msg.clone()));
-         crate::toast(&msg);
+      apply_update(slot, &update);
+   });
+}
+
+/// Applies an update that [`check_and_notify_with`] already found, without
+/// querying the site again. The launch path uses this so a loader published
+/// between the two checks does not get staged silently.
+fn apply_found(update: Update) {
+   let Some(slot) = begin("Applying updates...") else {
+      log::info!("update apply: already running");
+      crate::toast("Update already in progress...");
+      return;
+   };
+   thread::spawn(move || {
+      apply_update(slot, &update);
+   });
+}
+
+fn apply_update(slot: Slot, update: &Update) {
+   // The site's plugins are built against its loader and can call API this
+   // one lacks, so with a loader update they wait in `plugins.next/` for it.
+   if let Some(version) = &update.loader
+      && let Some(platform) = crate::platform()
+   {
+      if platform.loader_updates().in_app() {
+         platform.update_loader(slot, version, update);
          return;
       }
-      let mut updated_plugins = Vec::new();
-      let mut failed = Vec::new();
-      let mut declined = Vec::new();
-      if !update.plugins.is_empty() {
-         slot.step(format!(
-            "Updating {} plugin{}...",
-            update.plugins.len(),
-            if update.plugins.len() == 1 { "" } else { "s" }
-         ));
-         for name in &update.plugins {
-            let installed = download(name, &update)
-               .and_then(|fetched| install_update(name, fetched, |adds| allowed(name, adds)));
-            match installed {
-               Ok(Outcome::Installed) => {
-                  log::info!("ota updated plugin {name}");
-                  updated_plugins.push(name.clone());
-               },
-               Ok(Outcome::Declined(_)) => declined.push(name.clone()),
-               Err(err) => {
-                  log::error!("ota update {name} failed: {err}");
-                  failed.push(format!("{name}: {err}"));
-               },
-            }
+      let msg = format!(
+         "Sunbird {version} is available, {}.",
+         platform.loader_update_hint()
+      );
+      slot.finish(Some(msg.clone()));
+      crate::toast(&msg);
+      return;
+   }
+   let mut updated_plugins = Vec::new();
+   let mut failed = Vec::new();
+   let mut declined = Vec::new();
+   if !update.plugins.is_empty() {
+      slot.step(format!(
+         "Updating {} plugin{}...",
+         update.plugins.len(),
+         if update.plugins.len() == 1 { "" } else { "s" }
+      ));
+      for name in &update.plugins {
+         let installed = download(name, update)
+            .and_then(|fetched| install_update(name, fetched, |adds| allowed(name, adds)));
+         match installed {
+            Ok(Outcome::Installed) => {
+               log::info!("ota updated plugin {name}");
+               updated_plugins.push(name.clone());
+            },
+            Ok(Outcome::Declined(_)) => declined.push(name.clone()),
+            Err(err) => {
+               log::error!("ota update {name} failed: {err}");
+               failed.push(format!("{name}: {err}"));
+            },
          }
-         forget_updated(&updated_plugins);
       }
+      forget_updated(&updated_plugins);
+   }
 
-      // A failed plugin used to go unreported whenever the loader update below
-      // still had to run, since only `update.loader.is_none()` printed it.
-      // The slot is released either way, and the failure keeps its line.
-      let mut lines = Vec::new();
-      if !failed.is_empty() {
-         let msg = format!("Plugin update failed: {}", failed.join("; "));
-         log::error!("{msg}");
-         crate::toast(&msg);
-         lines.push(msg);
-      }
-      if !declined.is_empty() {
-         lines.push(format!(
-            "Kept the current {}, Update asks again",
-            declined.join(", ")
-         ));
-      }
-      slot.finish((!lines.is_empty()).then(|| lines.join(". ")));
-      if !updated_plugins.is_empty()
-         && let Some(platform) = crate::platform()
-      {
-         platform.notify(Notice::PluginsUpdated(&updated_plugins));
-      }
-   });
+   // A failed plugin used to go unreported whenever the loader update below
+   // still had to run, since only `update.loader.is_none()` printed it.
+   // The slot is released either way, and the failure keeps its line.
+   let mut lines = Vec::new();
+   if !failed.is_empty() {
+      let msg = format!("Plugin update failed: {}", failed.join("; "));
+      log::error!("{msg}");
+      crate::toast(&msg);
+      lines.push(msg);
+   }
+   if !declined.is_empty() {
+      lines.push(format!(
+         "Kept the current {}, Update asks again",
+         declined.join(", ")
+      ));
+   }
+   slot.finish((!lines.is_empty()).then(|| lines.join(". ")));
+   if !updated_plugins.is_empty()
+      && let Some(platform) = crate::platform()
+   {
+      platform.notify(Notice::PluginsUpdated(&updated_plugins));
+   }
 }
 
 /// Drops `updated` from what [`found`] still offers.
@@ -1094,20 +1330,30 @@ fn install_update(
    {
       return Err(format!("needs Sunbird {min}, update Sunbird first"));
    }
+   if let Fetched::Js(source) = &fetched
+      && let Some(min) = crate::Header::from(source.as_str()).min_discord
+      && discord_outdated(&min)
+   {
+      return Err(format!(
+         "needs a Discord build from {min} or later, update Discord first"
+      ));
+   }
    let adds = vet(name, &fetched)?;
    if !adds.is_empty() && !allow(&adds) {
       return Ok(Outcome::Declined(adds));
    }
-   let _guard = crate::initial_plugins::file_lock();
+   let guard = crate::initial_plugins::file_lock();
    if crate::reach(name).is_none() {
       return Err(format!("{name} was uninstalled"));
    }
    crate::native::pin(name);
    match fetched {
-      Fetched::Js(source) => crate::save_source_locked(name, source, true),
-      Fetched::Wasm(bytes) => crate::save_wasm_locked(name, bytes),
+      Fetched::Js(source) => crate::save_source_locked(name, source, true, false),
+      Fetched::Wasm(bytes) => crate::save_wasm_locked(name, &bytes, false),
    }
    .map_err(|err| err.to_string())?;
+   drop(guard);
+   crate::needs_restart(name);
    Ok(Outcome::Installed)
 }
 
@@ -1302,27 +1548,25 @@ pub fn adopt_staged(home: &Path, plugins: &Path) {
          },
       };
       let path = entry.path();
-      let Some(component) = path.extension().and_then(|extension| {
-         match extension.to_str()? {
-            "js" => Some(false),
-            "wasm" => Some(true),
-            _ => None,
-         }
-      }) else {
-         continue;
+      let other = match path.extension().and_then(std::ffi::OsStr::to_str) {
+         Some("js") => "wasm",
+         Some("wasm") => "js",
+         _ => continue,
       };
       let moved = entry.file_type().and_then(|kind| {
          if !kind.is_file() {
             return Err(io::Error::new(ErrorKind::InvalidData, "not a regular file"));
          }
-         fs::rename(&path, plugins.join(entry.file_name()))?;
-         // The component replaces the plugin's JS build, which would otherwise
-         // stay on disk.
-         if component {
-            let js = plugins.join(path.with_extension("js").file_name().unwrap_or_default());
-            remove_if_exists(&js)?;
+         let target = plugins.join(entry.file_name());
+         let previous = target.with_extension(other);
+         if !previous.try_exists()? {
+            return fs::rename(&path, target);
          }
-         Ok(())
+         // A leftover wasm file hides the JS build at startup. Keep the stage
+         // until cleanup succeeds so either format change can be retried.
+         atomic_file::write_if_changed(&target, &fs::read(&path)?)?;
+         remove_if_exists(&previous)?;
+         fs::remove_file(&path)
       });
       if let Err(err) = moved {
          failed = true;
@@ -1341,6 +1585,47 @@ pub fn adopt_staged(home: &Path, plugins: &Path) {
 
 #[cfg(test)]
 mod tests {
+   #[test]
+   fn holds_back_only_on_an_older_readable_discord_day() {
+      use super::older_than;
+      assert!(older_than("2026-12-09", "2026-12-10"));
+      assert!(older_than("2025-12-31", "2026-01-01"));
+      assert!(!older_than("2026-12-10", "2026-12-10"));
+      assert!(!older_than("2026-12-13", "2026-12-10"));
+      // A day either side can't be read as holds nothing back.
+      assert!(!older_than("2.0.101321", "2026-12-10"));
+      assert!(!older_than("2026-12-09", "2026/12/10"));
+      assert!(!older_than("2026-12-09", "2026-13-01"));
+      assert!(!older_than("2026-12-09", "2026-12-1"));
+      assert!(!older_than("2026-12-09", "2026-12-10-01"));
+      assert!(!older_than("", "2026-12-10"));
+      assert_eq!(
+         crate::Header::from("// @min-discord 2026-12-09\nphoenix;")
+            .min_discord
+            .as_deref(),
+         Some("2026-12-09")
+      );
+   }
+
+   #[test]
+   fn compares_plugin_versions() {
+      use super::newer_version;
+      assert_eq!(newer_version("1.2.1", "1.2.0"), Some(true));
+      assert_eq!(newer_version("1.10.0", "1.9.3"), Some(true));
+      assert_eq!(newer_version("1.2", "1.2.0"), Some(false));
+      assert_eq!(newer_version("v2.0.0", "1.9"), Some(true));
+      assert_eq!(newer_version("1.2.0", "1.3.0"), Some(false));
+      assert_eq!(newer_version("2", "2.0.0"), Some(false));
+      assert_eq!(newer_version("1.2.0-beta", "1.1.0"), Some(true));
+      assert_eq!(newer_version("1.2.0-rc.10", "1.2.0-rc.2"), Some(true));
+      assert_eq!(newer_version("1.2.0-rc.1", "1.2.0"), Some(false));
+      assert_eq!(newer_version("1.2.0", "1.2.0-rc.1"), Some(true));
+      assert_eq!(newer_version("1.2.0+build.2", "1.2.0+build.1"), Some(false));
+      assert_eq!(newer_version("1.02.0", "1.1.0"), None);
+      assert_eq!(newer_version("1.2.3.4", "1.2.3"), None);
+      assert_eq!(newer_version("1.2.0", ""), None);
+   }
+
    use std::sync::atomic::{
       AtomicUsize,
       Ordering,
@@ -1369,6 +1654,7 @@ mod tests {
          Some(&DiscordLoader {
             release: "v0.7.1".to_owned(),
             version: "2026.12.06.1934-bb475f2".to_owned(),
+            crcs:    BTreeMap::from([("linux-x86_64".to_owned(), 159_649_505)]),
          })
       );
       assert_eq!(site.discord_loaders.get("2.0.100825"), None);
@@ -1429,6 +1715,35 @@ mod tests {
    }
 
    #[test]
+   fn adoption_retries_format_changes_until_the_old_build_is_gone() {
+      let home = stage_dir();
+      let stage = home.join(STAGED);
+      let plugins = home.join("plugins");
+      fs::create_dir_all(plugins.join("blocked.js")).unwrap();
+      fs::write(stage.join(STAGED_FOR), VERSION).unwrap();
+      fs::write(plugins.join("switch.wasm"), b"old").unwrap();
+      fs::write(stage.join("switch.js"), b"script").unwrap();
+      fs::write(stage.join("blocked.wasm"), b"component").unwrap();
+
+      adopt_staged(&home, &plugins);
+      assert_eq!(fs::read(plugins.join("switch.js")).unwrap(), b"script");
+      assert!(!plugins.join("switch.wasm").exists());
+      assert!(!stage.join("switch.js").exists());
+      assert!(stage.join("blocked.wasm").is_file());
+
+      fs::remove_dir(plugins.join("blocked.js")).unwrap();
+      fs::write(plugins.join("blocked.js"), b"old").unwrap();
+      adopt_staged(&home, &plugins);
+      assert_eq!(
+         fs::read(plugins.join("blocked.wasm")).unwrap(),
+         b"component"
+      );
+      assert!(!plugins.join("blocked.js").exists());
+      assert!(!stage.exists());
+      fs::remove_dir_all(home).unwrap();
+   }
+
+   #[test]
    fn local_changes_discard_only_the_superseded_update() {
       let home = stage_dir();
       let stage = home.join(STAGED);
@@ -1473,6 +1788,42 @@ mod tests {
       assert_eq!(site.launcher_crcs.get("sunbird-linux.sh"), Some(&42));
       let old = serde_json::from_str::<Site>(r#"{"loader": "1", "plugins": {}}"#).unwrap();
       assert!(old.launcher_crcs.is_empty() && old.loader_crcs.is_empty());
+   }
+
+   #[test]
+   fn updates_plugins_whose_listed_copy_differs_and_is_newer() {
+      let site: Site = serde_json::from_str(
+         r#"{
+            "loader": "1",
+            "plugins": { "js-only": 7 },
+            "wasm_plugins": { "member-count": 2 },
+            "plugin_versions": { "member-count": "1.1.0" }
+         }"#,
+      )
+      .unwrap();
+      // A component this loader refused to run, as the wasm host lists it.
+      assert_eq!(
+         site.update_for("member-count", Some("1.0.0"), Some(1), true),
+         Some((2, true))
+      );
+      assert_eq!(
+         site.update_for("member-count", Some("1.0.0"), Some(2), true),
+         None
+      );
+      assert_eq!(
+         site.update_for("member-count", Some("1.1.0"), Some(1), true),
+         None
+      );
+      assert_eq!(
+         site.update_for("member-count", Some("1.0.0"), None, true),
+         None
+      );
+      assert_eq!(site.update_for("js-only", None, Some(1), true), None);
+      assert_eq!(
+         site.update_for("js-only", None, Some(1), false),
+         Some((7, false))
+      );
+      assert_eq!(site.update_for("unlisted", None, Some(1), true), None);
    }
 
    #[test]
@@ -1552,11 +1903,14 @@ mod tests {
          assert_eq!(take(), [url]);
       }
       // Stable's archive from before it had one.
-      assert_eq!(
-         discord_builds_with(Channel::Stable, site(&stable, 404)).unwrap(),
-         DISCORD_BUILDS.as_bytes()
-      );
-      assert_eq!(take(), [stable.clone(), DISCORD_BUILDS.to_owned()]);
+      let missing = discord_builds_with(Channel::Stable, site(&stable, 404));
+      if CUSTOM_SITE {
+         assert!(missing.is_err());
+         assert_eq!(take(), std::slice::from_ref(&stable));
+      } else {
+         assert_eq!(missing.unwrap(), DISCORD_BUILDS.as_bytes());
+         assert_eq!(take(), [stable.clone(), DISCORD_BUILDS.to_owned()]);
+      }
       // Only a missing copy falls back, and only on stable.
       assert!(discord_builds_with(Channel::Stable, site(&stable, 503)).is_err());
       assert_eq!(take(), [stable]);
@@ -1658,6 +2012,10 @@ mod tests {
          .development_note()
          .unwrap();
       assert!(note.contains("/src/target/libphoenix.so"), "{note}");
+      let note = LoaderUpdates::Development(Some(PathBuf::from(r"\\?\C:\src\phoenix.dll")))
+         .development_note()
+         .unwrap();
+      assert!(note.contains(r"(C:\src\phoenix.dll)"), "{note}");
    }
 
    #[test]
@@ -1667,6 +2025,20 @@ mod tests {
       assert!(verify_asset("a.sh", b"#!/bin/sh", crc, script).is_ok());
       assert!(verify_asset("a.sh", b"#!/bin/sh", crc ^ 1, script).is_err());
       assert!(verify_asset("a.sh", b"MZ", crc, script).is_err());
+   }
+
+   #[test]
+   fn updates_plugins_alone_without_a_loader() {
+      let plugins = Update {
+         plugins: vec!["permissions-viewer".to_owned()],
+         ..update(&[])
+      };
+      assert!(plugin_only(&plugins));
+      assert!(!plugin_only(&Update {
+         loader: Some("2026.12.20".to_owned()),
+         ..plugins
+      }));
+      assert!(!plugin_only(&update(&[])));
    }
 
    #[test]

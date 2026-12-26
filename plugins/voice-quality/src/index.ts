@@ -20,11 +20,13 @@ if (voice) {
       channels: {
         type: "select",
         title: "Microphone channels",
-        description: "Forced stereo preserves both channels from a stereo microphone. Rejoin voice to apply.",
+        description: voice.forceStereo
+          ? "Stereo keeps both channels of a stereo microphone. Rejoin voice to apply."
+          : "Applies when Discord configures the microphone. Available channels depend on your device and audio processing.",
         options: [
           { value: "auto", label: "Discord default" },
-          ...(voice.forceStereo ? [{ value: "stereo", label: "Forced stereo and mono-downmix bypass" }] : []),
-          { value: "mono", label: "Mono downmix" },
+          { value: "stereo", label: voice.forceStereo ? "Forced stereo and mono-downmix bypass" : "Allow stereo capture" },
+          { value: "mono", label: "Limit to mono" },
         ],
         onChange: apply,
       },
@@ -32,8 +34,8 @@ if (voice) {
     ...(voice.sampleRate && {
       sampleRate: {
         type: "switch",
-        title: "Forced 48 kHz",
-        description: "Selects Phoenix’s 48 kHz microphone processing mode. Rejoin voice to apply.",
+        title: "Allow 48 kHz microphone capture",
+        description: "Applies when Discord configures the microphone. The media engine chooses a rate supported by your device.",
         default: false,
         onChange: apply,
       },
@@ -64,7 +66,7 @@ if (voice) {
 
   function apply(): void {
     const channels = settings.channels;
-    const format = channels === "mono" || (channels === "stereo" && voice?.forceStereo) ? channels : "auto";
+    const format = channels === "mono" || channels === "stereo" ? channels : "auto";
     if (!voice?.configure(Number(settings.bitrate ?? 0), format, settings.sampleRate ?? false)) {
       phoenix.log.warn("Voice quality settings could not be applied on this build.");
     }

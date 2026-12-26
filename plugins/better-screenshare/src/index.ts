@@ -11,7 +11,7 @@ if (share) {
       custom: {
         type: "switch",
         title: "Custom screen-share quality",
-        description: "Apply the bitrate and frame-rate settings to outgoing screen shares, including an active share.",
+        description: "Request custom bitrate and frame rate for outgoing shares within Discord’s limits.",
         default: false,
         onChange: () => apply(true),
       },

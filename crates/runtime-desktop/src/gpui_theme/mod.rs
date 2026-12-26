@@ -6,10 +6,7 @@
 //! `--radius-scale`. Geometry is restored around `draw` so re-presented scenes
 //! never compound-scale.
 
-use std::path::{
-   Path,
-   PathBuf,
-};
+use std::path::Path;
 
 use phoenix_hook::image::Image;
 
@@ -48,6 +45,8 @@ pub struct ThemeFile {
    pub name:        String,
    pub description: Option<String>,
    pub author:      Option<String>,
+   /// Whether it gives settings with `@param` tags.
+   pub settings:    bool,
 }
 
 /// `*.theme.css` and `*.theme.json` files in `dir`, named by their metadata.
@@ -61,9 +60,25 @@ pub fn list(dir: &Path) -> Vec<ThemeFile> {
             name:        entry.meta.name,
             description: entry.meta.description,
             author:      entry.meta.author,
+            settings:    !entry.meta.params.is_empty(),
          }
       })
       .collect()
+}
+
+/// Opens the file at `path` in the system's text editor (`open -t` on macOS,
+/// the `.css` handler elsewhere), waiting like [`open_dir`].
+pub fn edit_file(path: &Path) {
+   let mut opener = if cfg!(windows) {
+      std::process::Command::new("explorer")
+   } else if cfg!(target_os = "macos") {
+      let mut open = std::process::Command::new("open");
+      open.arg("-t");
+      open
+   } else {
+      std::process::Command::new("xdg-open")
+   };
+   let _ = opener.arg(path).status();
 }
 
 /// Opens `dir` in the file manager. It waits for the opener, which exits once
@@ -71,6 +86,10 @@ pub fn list(dir: &Path) -> Vec<ThemeFile> {
 /// zombie until Discord exits; every caller runs it on its own thread.
 pub fn open_dir(dir: &Path) {
    let _ = std::fs::create_dir_all(dir);
+   let _ = show_dir(dir);
+}
+
+pub fn show_dir(dir: &Path) -> std::io::Result<()> {
    let opener = if cfg!(windows) {
       "explorer"
    } else if cfg!(target_os = "macos") {
@@ -78,7 +97,11 @@ pub fn open_dir(dir: &Path) {
    } else {
       "xdg-open"
    };
-   let _ = std::process::Command::new(opener)
-      .arg(PathBuf::from(dir))
-      .status();
+   let status = std::process::Command::new(opener).arg(dir).status()?;
+   // Explorer can exit with 1 after handing the folder to a running instance.
+   if cfg!(windows) || status.success() {
+      Ok(())
+   } else {
+      Err(std::io::Error::other(status.to_string()))
+   }
 }

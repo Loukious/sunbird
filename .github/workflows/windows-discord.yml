@@ -1,0 +1,85 @@
+name: Windows Discord updates
+
+# Offers each new Discord Development build as a pull request once every
+# locator finds its patch in it. Merging one publishes the pin, and Sunbird
+# then installs that Discord with the matching loader.
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: windows-discord
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  check:
+    if: github.repository == 'Loukious/sunbird'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - id: latest
+        name: Read Discord's manifest
+        run: |
+          curl -fsSL --proto =https --retry 3 \
+            'https://updates.discord.com/distributions/phoenix/manifests/latest?platform=win&arch=x64&channel=development' |
+            jq -e '.full | {
+              version: (.host_version | map(tostring) | join(".")),
+              url,
+              sha256: .package_sha256,
+              size: .package_size
+            }' > latest.json
+          version=$(jq -r .version latest.json)
+          case $version in *[!0-9.]* | '') echo "::error::not a version: $version"; exit 1 ;; esac
+          pinned=$(jq -r '.distros["windows-x86_64"].version' web/discord.json)
+          newest=$(printf '%s\n%s\n' "$pinned" "$version" | sort -V | tail -n 1)
+          open=$(gh pr list --head "discord-windows-$version" --state all --json number --jq length)
+          if [ "$version" = "$pinned" ] || [ "$newest" != "$version" ] || [ "$open" != 0 ]; then
+            echo "Discord $version needs nothing (pinned $pinned, $open pull requests)"
+          else
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.latest.outputs.version != ''
+        name: Pin it
+        run: |
+          jq --slurpfile latest latest.json '
+            .distros["windows-x86_64"] as $old
+            | .desktop.windows = $latest[0].version
+            | .distros["windows-x86_64"] = ($latest[0] + {previous: ($old | del(.previous))})
+          ' web/discord.json > pins.json
+          mv pins.json web/discord.json
+          rm latest.json
+      - if: steps.latest.outputs.version != ''
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - if: steps.latest.outputs.version != ''
+        name: Check every locator
+        run: |
+          sudo apt-get install -y brotli
+          cargo build --locked --release -p sigscan
+          sh scripts/check-discord.sh windows-x86_64 target/release/sigscan "$RUNNER_TEMP/distro"
+      - if: steps.latest.outputs.version != ''
+        name: Open a pull request
+        env:
+          VERSION: ${{ steps.latest.outputs.version }}
+        run: |
+          branch=discord-windows-$VERSION
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git commit -m "discord: pin windows $VERSION" -- web/discord.json
+          git push "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" "$branch"
+          gh pr create --base main --head "$branch" --title "discord: pin windows $VERSION" \
+            --body "Every locator found its patch in Discord Development $VERSION, including the media engine's. This is an offline check, so start that build with Sunbird before merging. Merging publishes it to everyone on this fork."
