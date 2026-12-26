@@ -38,8 +38,29 @@ const PLUGIN: &str = "fakenitro";
 type ResolveTheme = unsafe extern "C" fn(*mut u8, *const u8, *const u8, u8, u8) -> *mut u8;
 type BuildPalette = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
 type CommitLocalTheme = unsafe extern "C" fn(*const u8, usize, usize, *mut u8);
-type PickTheme = unsafe extern "C" fn(*mut u8, u32, u8, usize, *mut u8);
-type ClearTheme = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut u8);
+type SaveAccount = unsafe extern "C" fn(
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> usize;
+type EditAccount = unsafe extern "C" fn(
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> usize;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -51,8 +72,8 @@ struct Choices {
 static RESOLVE: OnceLock<ResolveTheme> = OnceLock::new();
 static BUILD_PALETTE: OnceLock<BuildPalette> = OnceLock::new();
 static COMMIT_LOCAL: OnceLock<CommitLocalTheme> = OnceLock::new();
-static PICK: OnceLock<PickTheme> = OnceLock::new();
-static CLEAR: OnceLock<ClearTheme> = OnceLock::new();
+static SAVE_ACCOUNT: OnceLock<SaveAccount> = OnceLock::new();
+static EDIT_ACCOUNT: OnceLock<EditAccount> = OnceLock::new();
 static THEMES: OnceLock<Vec<Gradient>> = OnceLock::new();
 static THEME: AtomicUsize = AtomicUsize::new(usize::MAX);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -158,18 +179,18 @@ fn install_themes(image: &Image<'static>, found: desktop_appearance::Theme) -> R
       commit_local_theme as *const () as usize,
    )?;
    let _ = COMMIT_LOCAL.set(unsafe { std::mem::transmute::<usize, CommitLocalTheme>(commit) });
-   let pick = hook(
-      found.pick,
+   let save_account = hook(
+      found.save_account,
       desktop_appearance::THEME_PROLOGUE,
-      pick_theme as *const () as usize,
+      save_account_theme as *const () as usize,
    )?;
-   let _ = PICK.set(unsafe { std::mem::transmute::<usize, PickTheme>(pick) });
-   let clear = hook(
-      found.clear,
-      desktop_appearance::CLEAR_THEME_PROLOGUE,
-      clear_theme as *const () as usize,
+   let _ = SAVE_ACCOUNT.set(unsafe { std::mem::transmute::<usize, SaveAccount>(save_account) });
+   let edit_account = hook(
+      found.edit_account,
+      desktop_appearance::THEME_PROLOGUE,
+      edit_account_theme as *const () as usize,
    )?;
-   let _ = CLEAR.set(unsafe { std::mem::transmute::<usize, ClearTheme>(clear) });
+   let _ = EDIT_ACCOUNT.set(unsafe { std::mem::transmute::<usize, EditAccount>(edit_account) });
    THEME.store(selected.unwrap_or(usize::MAX), Ordering::Release);
    let _ = THEMES.set(found.gradients);
    log::info!("appearance: installed native theme hooks");
@@ -213,7 +234,8 @@ extern "C" fn commit_local_theme(gradient: *const u8, first: usize, second: usiz
 }
 
 fn forget_theme() {
-   if selected_gradient().is_some() {
+   if let Some(gradient) = selected_gradient() {
+      log::info!("appearance: a new pick replaces the saved {}", gradient.id);
       save(|choices| {
          THEME.store(usize::MAX, Ordering::Release);
          choices.theme = None;
@@ -221,18 +243,46 @@ fn forget_theme() {
    }
 }
 
-/// An account with Nitro keeps its pick itself, so the saved one must not stay
-/// over it. Without Nitro the original commits the new pick locally.
-extern "C" fn pick_theme(host: *mut u8, number: u32, kind: u8, source: usize, app: *mut u8) {
+/// The account keeps the theme picked here, so the saved one must not stay
+/// over it. Without Nitro a preset goes to `commit_local_theme` instead.
+extern "C" fn save_account_theme(
+   kind: usize,
+   name: usize,
+   len: usize,
+   has_preset: usize,
+   preset: usize,
+   source: usize,
+   source_len: usize,
+   store: usize,
+   vtable: usize,
+   app: usize,
+) -> usize {
    forget_theme();
-   // SAFETY: forwards the click on a preset.
-   unsafe { PICK.wait()(host, number, kind, source, app) };
+   // SAFETY: forwards every argument as it came.
+   unsafe {
+      SAVE_ACCOUNT.wait()(
+         kind, name, len, has_preset, preset, source, source_len, store, vtable, app,
+      )
+   }
 }
 
-extern "C" fn clear_theme(host: *mut u8, name: *const u8, len: usize, app: *mut u8) {
+/// As [`save_account_theme`], for a change to the theme the account has.
+extern "C" fn edit_account_theme(
+   change: usize,
+   source: usize,
+   source_len: usize,
+   store: usize,
+   vtable: usize,
+   then: usize,
+   then_a: usize,
+   then_b: usize,
+   app: usize,
+) -> usize {
    forget_theme();
-   // SAFETY: forwards the existing base-theme selection.
-   unsafe { CLEAR.wait()(host, name, len, app) };
+   // SAFETY: forwards every argument as it came.
+   unsafe {
+      EDIT_ACCOUNT.wait()(change, source, source_len, store, vtable, then, then_a, then_b, app)
+   }
 }
 
 const unsafe fn write_local_theme(state: *mut u8, gradient: &Gradient) {

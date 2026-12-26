@@ -23,10 +23,6 @@ pub const THEME_PROLOGUE: Prologue = Prologue {
    pattern: Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? 00 00"),
    len:     19,
 };
-pub const CLEAR_THEME_PROLOGUE: Prologue = Prologue {
-   pattern: Pattern::new("55 41 56 56 57 53 48 81 EC ?? ?? 00 00 48 8D AC 24 ?? ?? 00 00"),
-   len:     21,
-};
 pub const COMMIT_PROLOGUE: Prologue = Prologue {
    pattern: Pattern::new("41 57 41 56 41 54 56 57 55 53 48 83 EC ?? 4C 89 CB"),
    len:     17,
@@ -46,10 +42,10 @@ pub const ICON_ROW_WORDS: usize = 5;
 
 pub struct Theme {
    pub resolve:       usize,
-   /// The click on a preset. It saves to the account with Nitro, and goes on
-   /// to `commit_local` without.
-   pub pick:          usize,
-   pub clear:         usize,
+   /// Saves a base theme with an optional preset to the account.
+   pub save_account:  usize,
+   /// Changes the account's theme: a base, a preset, or the system's.
+   pub edit_account:  usize,
    pub commit_local:  usize,
    pub build_palette: usize,
    pub publish:       usize,
@@ -102,10 +98,6 @@ pub fn themes(image: &Image<'_>, mana: &ManaTheme) -> Found<Theme> {
        00 00 00 48 89 D7 48 89 C6 F3 48 A5",
    );
    const PALETTE: Pattern = Pattern::new("80 BF A0 00 00 00 02 48 8D 47 40 4C 0F 45 C0");
-   const CLEAR: Pattern = Pattern::new(
-      "55 41 56 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 48 C7 45 ?? FE FF FF FF \
-       4C 89 CE 4C 89 C3 49 89 D6 48 89 CF E8 ?? ?? ?? ?? 4D 85 F6",
-   );
    if Abi::of(image) != Abi::Win64
       || mana.size != THEME_STATE_SIZE
       || mana.layout.base_theme != THEME_STATE_BASE
@@ -122,14 +114,13 @@ pub fn themes(image: &Image<'_>, mana: &ManaTheme) -> Found<Theme> {
    let lookup = call(image, site + 6).ok_or("missing preset lookup")?;
    let gradients = gradient_table(image, lookup).ok_or("appearance gradient table changed")?;
    let commit_local = local_theme_commit(image, lookup)?;
-   let pick = preset_pick(image, lookup)?;
+   let (save_account, edit_account) = account_theme(image, lookup)?;
    let palette = one("appearance gradient palette", &image.scan(PALETTE))?;
    let build_palette = entry(image, palette, THEME_PROLOGUE)?;
-   let clear = entry(image, one("base theme selection", &image.scan(CLEAR))?, CLEAR_THEME_PROLOGUE)?;
    Ok(Theme {
       resolve,
-      pick,
-      clear,
+      save_account,
+      edit_account,
       commit_local,
       build_palette,
       publish: mana.set_global,
@@ -137,21 +128,36 @@ pub fn themes(image: &Image<'_>, mana: &ManaTheme) -> Found<Theme> {
    })
 }
 
-fn preset_pick(image: &Image<'_>, lookup: usize) -> Found<usize> {
-   // Asks for the Nitro perk, then finds the preset by its number.
-   const PICK: Pattern = Pattern::new(
-      "E8 ?? ?? ?? ?? 41 89 C4 89 F9 E8 ?? ?? ?? ?? 48 85 C0 74 ?? 31 C9 80 78 60 00",
+/// The two functions every theme picker saves to the account with.
+fn account_theme(image: &Image<'_>, lookup: usize) -> Found<(usize, usize)> {
+   // A preset by its number, with the one name the event reports.
+   const PRESET: Pattern = Pattern::new(
+      "0F 57 C0 0F 11 44 24 28 48 89 7C 24 20 48 8D 15 ?? ?? ?? ?? 41 B8 01 00 00 00 4C 89 E9 4C \
+       8B 4C 24 50 E8 ?? ?? ?? ??",
    );
-   // The local commit runs only without the perk.
-   const BRANCH: Pattern = Pattern::new("45 84 E4 74 ?? 4C 89 F9 E8 ?? ?? ?? ??");
-   let sites = image
-      .scan(PICK)
-      .into_iter()
-      .filter(|&site| call(image, site + 10) == Some(lookup))
-      .collect::<Vec<_>>();
-   let pick = entry(image, one("appearance preset pick", &sites)?, THEME_PROLOGUE)?;
-   one("appearance preset branch", &BRANCH.find_in(body(image, pick)?))?;
-   Ok(pick)
+   const FIND: Pattern = Pattern::new("89 CD E8 ?? ?? ?? ?? 48 85 C0 0F 84");
+   const COPY: Pattern = Pattern::new("48 89 F2 E8 ?? ?? ?? ??");
+   const SAVE: Pattern = Pattern::new(
+      "4C 89 E9 48 89 F2 E8 ?? ?? ?? ?? C6 85 ?? ?? ?? ?? 01 44 89 64 24 28 44 89 74 24 20 4C 89 \
+       E9 44 89 FA 49 89 D8 49 89 F9 E8 ?? ?? ?? ??",
+   );
+   let site = one("account theme preset", &image.scan(PRESET))?;
+   let (preset, _) = image.function_bounds(site).ok_or("missing account preset")?;
+   let find = preset + one("account preset lookup", &FIND.find_in(body(image, preset)?))?;
+   if call(image, find + 2) != Some(lookup) {
+      return Err("account preset lookup changed".into());
+   }
+   let edit = call(image, site + 34).ok_or("missing account theme edit")?;
+   let site = one("account theme save", &image.scan(SAVE))?;
+   let save = entry(image, site, THEME_PROLOGUE)?;
+   // Both start from a copy of the account's appearance.
+   let copy = call(image, site + 6).ok_or("missing appearance copy")?;
+   if entry(image, edit, THEME_PROLOGUE)? != edit
+      || !COPY.find_in(body(image, edit)?).into_iter().any(|at| call(image, edit + at + 3) == Some(copy))
+   {
+      return Err("account theme edit changed".into());
+   }
+   Ok((save, edit))
 }
 
 fn local_theme_commit(image: &Image<'_>, lookup: usize) -> Found<usize> {
