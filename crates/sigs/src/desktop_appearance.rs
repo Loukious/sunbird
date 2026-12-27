@@ -89,6 +89,12 @@ fn reference(image: &Image<'_>, at: usize) -> Option<usize> {
    disasm(image.read(at, 7)?, at, 1).first()?.target
 }
 
+/// The change `edit_account` takes: a word that is [`CHANGE_SYSTEM`] for the
+/// system's theme, else whether it picks a preset, and that preset's number.
+pub const CHANGE_SYSTEM: u64 = u64::MAX - 1;
+pub const CHANGE_HAS_PRESET: usize = 0x38;
+pub const CHANGE_PRESET: usize = 0x3C;
+
 pub fn themes(image: &Image<'_>, mana: &ManaTheme) -> Found<Theme> {
    const OUTPUT: Pattern = Pattern::new(
       "44 88 63 68 48 8D B5 ?? ?? ?? ?? B9 0C 00 00 00 48 89 DF F3 48 A5 44 88 6B 60",
@@ -141,6 +147,11 @@ fn account_theme(image: &Image<'_>, lookup: usize) -> Found<(usize, usize)> {
       "4C 89 E9 48 89 F2 E8 ?? ?? ?? ?? C6 85 ?? ?? ?? ?? 01 44 89 64 24 28 44 89 74 24 20 4C 89 \
        E9 44 89 FA 49 89 D8 49 89 F9 E8 ?? ?? ?? ??",
    );
+   // The edit's own reads of the change, for the event it reports.
+   const CHANGE: Pattern = Pattern::new(
+      "49 8B 0A 48 83 F9 FE 75 ?? 31 D2 45 31 C9 EB ?? 48 83 F9 FF 74 ?? 4D 8B 4A 08 EB ?? 45 31 \
+       C9 41 8B 52 38 45 8B 42 3C",
+   );
    let site = one("account theme preset", &image.scan(PRESET))?;
    let (preset, _) = image.function_bounds(site).ok_or("missing account preset")?;
    let find = preset + one("account preset lookup", &FIND.find_in(body(image, preset)?))?;
@@ -152,6 +163,7 @@ fn account_theme(image: &Image<'_>, lookup: usize) -> Found<(usize, usize)> {
    let save = entry(image, site, THEME_PROLOGUE)?;
    // Both start from a copy of the account's appearance.
    let copy = call(image, site + 6).ok_or("missing appearance copy")?;
+   one("account theme change", &CHANGE.find_in(body(image, edit)?))?;
    if entry(image, edit, THEME_PROLOGUE)? != edit
       || !COPY.find_in(body(image, edit)?).into_iter().any(|at| call(image, edit + at + 3) == Some(copy))
    {

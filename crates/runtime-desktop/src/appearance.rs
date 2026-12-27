@@ -25,6 +25,9 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::Chosen;
 use phoenix_sigs::desktop_appearance::{
    self,
+   CHANGE_HAS_PRESET,
+   CHANGE_PRESET,
+   CHANGE_SYSTEM,
    GRADIENT_NUMBER,
    GRADIENT_TAG,
    Gradient,
@@ -243,8 +246,34 @@ fn forget_theme() {
    }
 }
 
-/// The account keeps the theme picked here, so the saved one must not stay
-/// over it. Without Nitro a preset goes to `commit_local_theme` instead.
+/// Keeps what a picker saves to the account. The server drops a preset from an
+/// account without Nitro moments later, so only the copy here lasts.
+fn follow_pick(preset: Option<u32>) {
+   match preset {
+      Some(number) => remember_theme(number),
+      None => forget_theme(),
+   }
+}
+
+/// The preset a change to the account's theme picks.
+///
+/// # Safety
+///
+/// `change` is the argument of `edit_account`.
+unsafe fn changed_preset(change: *const u8) -> Option<u32> {
+   // SAFETY: the locator checked that the function reads these same fields.
+   unsafe {
+      (change.cast::<u64>().read_unaligned() != CHANGE_SYSTEM
+         && change
+            .add(CHANGE_HAS_PRESET)
+            .cast::<u32>()
+            .read_unaligned()
+            == 1)
+         .then(|| change.add(CHANGE_PRESET).cast::<u32>().read_unaligned())
+   }
+}
+
+/// A base theme with an optional preset, both passed as 32-bit values.
 extern "C" fn save_account_theme(
    kind: usize,
    name: usize,
@@ -257,7 +286,11 @@ extern "C" fn save_account_theme(
    vtable: usize,
    app: usize,
 ) -> usize {
-   forget_theme();
+   #[expect(
+      clippy::cast_possible_truncation,
+      reason = "the upper halves are not part of the arguments"
+   )]
+   follow_pick((has_preset as u32 == 1).then_some(preset as u32));
    // SAFETY: forwards every argument as it came.
    unsafe {
       SAVE_ACCOUNT.wait()(
@@ -278,9 +311,10 @@ extern "C" fn edit_account_theme(
    then_b: usize,
    app: usize,
 ) -> usize {
-   forget_theme();
-   // SAFETY: forwards every argument as it came.
+   // SAFETY: the change is borrowed for this call, whose arguments go on as
+   // they came.
    unsafe {
+      follow_pick(changed_preset(change as *const u8));
       EDIT_ACCOUNT.wait()(change, source, source_len, store, vtable, then, then_a, then_b, app)
    }
 }
@@ -366,6 +400,22 @@ mod tests {
    use phoenix_sigs::desktop_appearance::GRADIENT_SIZE;
 
    use super::*;
+
+   #[test]
+   fn a_change_gives_its_preset() {
+      let change = |first: u64, has: u32, preset: u32| {
+         let mut change = [0_u8; 0x40];
+         change[..8].copy_from_slice(&first.to_le_bytes());
+         change[CHANGE_HAS_PRESET..][..4].copy_from_slice(&has.to_le_bytes());
+         change[CHANGE_PRESET..][..4].copy_from_slice(&preset.to_le_bytes());
+         // SAFETY: the buffer holds every field read.
+         unsafe { changed_preset(change.as_ptr()) }
+      };
+      assert_eq!(change(4, 1, 11), Some(11));
+      assert_eq!(change(u64::MAX, 1, 11), Some(11));
+      assert_eq!(change(4, 0, 11), None);
+      assert_eq!(change(CHANGE_SYSTEM, 1, 11), None);
+   }
 
    #[test]
    fn theme_override_preserves_other_appearance_fields() {
