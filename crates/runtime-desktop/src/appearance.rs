@@ -40,6 +40,8 @@ const PLUGIN: &str = "fakenitro";
 
 type ResolveTheme = unsafe extern "C" fn(*mut u8, *const u8, *const u8, u8, u8) -> *mut u8;
 type BuildPalette = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
+type ClearGradient = unsafe extern "C" fn(usize, usize, *mut u8);
+type ApplyGradient = unsafe extern "C" fn(*const u8, *mut u8);
 type CommitLocalTheme = unsafe extern "C" fn(*const u8, usize, usize, *mut u8);
 type SaveAccount = unsafe extern "C" fn(
    usize,
@@ -74,6 +76,8 @@ struct Choices {
 
 static RESOLVE: OnceLock<ResolveTheme> = OnceLock::new();
 static BUILD_PALETTE: OnceLock<BuildPalette> = OnceLock::new();
+static CLEAR: OnceLock<ClearGradient> = OnceLock::new();
+static APPLY: OnceLock<ApplyGradient> = OnceLock::new();
 static COMMIT_LOCAL: OnceLock<CommitLocalTheme> = OnceLock::new();
 static SAVE_ACCOUNT: OnceLock<SaveAccount> = OnceLock::new();
 static EDIT_ACCOUNT: OnceLock<EditAccount> = OnceLock::new();
@@ -176,6 +180,18 @@ fn install_themes(image: &Image<'static>, found: desktop_appearance::Theme) -> R
       build_local_palette as *const () as usize,
    )?;
    let _ = BUILD_PALETTE.set(unsafe { std::mem::transmute::<usize, BuildPalette>(build_palette) });
+   let apply = hook(
+      found.apply,
+      desktop_appearance::THEME_PROLOGUE,
+      apply_gradient as *const () as usize,
+   )?;
+   let _ = APPLY.set(unsafe { std::mem::transmute::<usize, ApplyGradient>(apply) });
+   let clear = hook(
+      found.clear,
+      desktop_appearance::CLEAR_PROLOGUE,
+      clear_gradient as *const () as usize,
+   )?;
+   let _ = CLEAR.set(unsafe { std::mem::transmute::<usize, ClearGradient>(clear) });
    let commit = hook(
       found.commit_local,
       desktop_appearance::COMMIT_PROLOGUE,
@@ -328,6 +344,26 @@ const unsafe fn write_local_theme(state: *mut u8, gradient: &Gradient) {
          .copy_from_nonoverlapping(gradient.data.as_ptr(), gradient.data.len());
       state.add(THEME_STATE_BASE).write(gradient.base);
    }
+}
+
+/// Discord drops the gradient this way when the server does. The saved one goes
+/// back on with its colors, which the panels in Settings draw with.
+extern "C" fn clear_gradient(kind: usize, base: usize, theme: *mut u8) {
+   // SAFETY: the original leaves a complete theme the caller owns, which
+   // applying a gradient changes in place.
+   unsafe {
+      CLEAR.wait()(kind, base, theme);
+      if let Some(gradient) = selected_gradient() {
+         APPLY.wait()(gradient.data.as_ptr(), theme);
+      }
+   }
+}
+
+extern "C" fn apply_gradient(gradient: *const u8, theme: *mut u8) {
+   let gradient = selected_gradient().map_or(gradient, |saved| saved.data.as_ptr());
+   // SAFETY: a saved gradient has the layout of the one passed, which the
+   // original only reads.
+   unsafe { APPLY.wait()(gradient, theme) };
 }
 
 extern "C" fn build_local_palette(out: *mut u8, state: *const u8) -> *mut u8 {

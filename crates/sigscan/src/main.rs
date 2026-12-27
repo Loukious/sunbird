@@ -537,9 +537,11 @@ fn check(
                      let mana = locate::mana_theme::mana_theme(ix)?;
                      let theme = phoenix_sigs::desktop_appearance::themes(image, &mana)?;
                      Ok(format!(
-                        "{:#x} ({} gradients, palette {:#x}, commit {:#x}, account {:#x} {:#x})",
+                        "{:#x} ({} gradients, palette {:#x}, commit {:#x}, account {:#x} {:#x}, edits {:#x} \
+                         {:#x})",
                         theme.resolve, theme.gradients.len(), theme.build_palette,
                         theme.commit_local, theme.save_account, theme.edit_account,
+                        theme.clear, theme.apply,
                      ))
                   });
                   checks.report("app icons", || {

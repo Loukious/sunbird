@@ -23,6 +23,10 @@ pub const THEME_PROLOGUE: Prologue = Prologue {
    pattern: Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? 00 00"),
    len:     19,
 };
+pub const CLEAR_PROLOGUE: Prologue = Prologue {
+   pattern: Pattern::new("55 48 81 EC ?? 00 00 00 48 8D AC 24 ?? 00 00 00"),
+   len:     16,
+};
 pub const COMMIT_PROLOGUE: Prologue = Prologue {
    pattern: Pattern::new("41 57 41 56 41 54 56 57 55 53 48 83 EC ?? 4C 89 CB"),
    len:     17,
@@ -48,6 +52,10 @@ pub struct Theme {
    pub edit_account:  usize,
    pub commit_local:  usize,
    pub build_palette: usize,
+   /// Gives a theme a base's plain colors and no gradient.
+   pub clear:         usize,
+   /// Gives a theme a gradient, with the colors its panels take from it.
+   pub apply:         usize,
    pub publish:       usize,
    pub gradients:     Vec<Gradient>,
 }
@@ -123,15 +131,51 @@ pub fn themes(image: &Image<'_>, mana: &ManaTheme) -> Found<Theme> {
    let (save_account, edit_account) = account_theme(image, lookup)?;
    let palette = one("appearance gradient palette", &image.scan(PALETTE))?;
    let build_palette = entry(image, palette, THEME_PROLOGUE)?;
+   let (clear, apply) = theme_edits(image, build_palette)?;
    Ok(Theme {
       resolve,
       save_account,
       edit_account,
       commit_local,
       build_palette,
+      clear,
+      apply,
       publish: mana.set_global,
       gradients,
    })
+}
+
+/// What setting a base theme and setting a gradient do to a theme before its
+/// palette is built, once for a window's theme and once for the app's.
+fn theme_edits(image: &Image<'_>, build_palette: usize) -> Found<(usize, usize)> {
+   const CLEAR: Pattern = Pattern::new(
+      "4C 8D 85 ?? ?? ?? ?? 48 8B 8D ?? ?? ?? ?? 48 8B 95 ?? ?? ?? ?? E8 ?? ?? ?? ?? 90 C6 85 ?? \
+       ?? ?? ?? 01 C6 85 ?? ?? ?? ?? 00 48 8D 4D ?? 48 8D 95 ?? ?? ?? ?? E8",
+   );
+   const APPLY: Pattern = Pattern::new(
+      "48 8D 95 ?? ?? ?? ?? 48 89 ?? E8 ?? ?? ?? ?? 90 C6 85 ?? ?? ?? ?? 01 48 8D 4D ?? 48 8D 95 \
+       ?? ?? ?? ?? E8",
+   );
+   const NO_GRADIENT: Pattern = Pattern::new("C6 82 A0 00 00 00 02");
+   const IS_GRADIENT: Pattern = Pattern::new("80 79 60 02");
+   let edit = |what, site: Pattern, edit: usize, palette: usize| {
+      let mut found = image
+         .scan(site)
+         .into_iter()
+         .filter(|&at| call(image, at + palette) == Some(build_palette))
+         .filter_map(|at| call(image, at + edit))
+         .collect::<Vec<_>>();
+      found.dedup();
+      one(what, &found)
+   };
+   let clear = edit("theme base change", CLEAR, 21, 52)?;
+   let apply = edit("theme gradient change", APPLY, 10, 34)?;
+   one("theme gradient removal", &NO_GRADIENT.find_in(body(image, clear)?))?;
+   one("theme gradient check", &IS_GRADIENT.find_in(body(image, apply)?))?;
+   if entry(image, clear, CLEAR_PROLOGUE)? != clear || entry(image, apply, THEME_PROLOGUE)? != apply {
+      return Err("theme changes moved".into());
+   }
+   Ok((clear, apply))
 }
 
 /// The two functions every theme picker saves to the account with.
